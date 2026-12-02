@@ -154,9 +154,9 @@ setup() {
 }
 
 @test "guard denies input without tool_input" {
-    run bash -c 'echo '"'"'{"other":"field"}}'"'"' | '"$AGENT_BIN"' guard'
+    run bash -c 'echo '"'"'{"other":"field"}'"'"' | '"$AGENT_BIN"' guard'
     [ "$status" -eq 0 ]
-    [[ "$output" == *"deny"* ]]
+    [ "$(echo "$output" | jq -r .hookSpecificOutput.permissionDecision)" = deny ]
 }
 
 @test "guard denies a Bash call without a command" {

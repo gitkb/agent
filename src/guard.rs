@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 // ── Policy ──────────────────────────────────────────────
@@ -32,7 +32,7 @@ const BUILTINS: [(&str, &str); 8] = [
     ("meta.git.branch_force_delete", "git branch -D force-deletes a branch, losing commits that are merged nowhere. Safer alternatives:\n- git branch -d <branch> (safe delete: only works if merged)\n- git branch -v to check merge status first\n- git branch backup/<name> <branch> first to keep its commits"),
     ("meta.git.stash_drop", "git stash drop permanently removes a stash entry. Safer alternatives:\n- git stash list to review what will be dropped\n- git stash show <stash> to inspect contents first\n- git stash apply <stash> instead of pop (preserves the stash)"),
     ("meta.git.stash_clear", "git stash clear removes ALL stash entries permanently. Safer alternatives:\n- git stash list to review what will be cleared\n- git stash drop <stash> to remove specific entries one at a time"),
-    ("meta.rm.dangerous_paths", "rm -rf on ., .., /, ~, $HOME, * or .meta, or rm -r on a .git folder or a folder holding one, destroys repos and the work in them. Safer alternatives:\n- Remove specific files or build folders instead\n- Commit and push work you want to keep first"),
+    ("meta.rm.dangerous_paths", "rm -r on ., .., /, ~, $HOME, *, .meta, a .git folder or a folder holding one destroys repos and the work in them. Safer alternatives:\n- Remove specific files or build folders instead\n- Commit and push work you want to keep first"),
 ];
 
 /// How to write a policy file, for the error a bad one gives.
@@ -144,11 +144,12 @@ fn merge(rules: &mut Vec<Rule>, text: &str) -> Result<()> {
 /// For Bash tools: judges the command by its arguments.
 /// For Edit/Write/Read/NotebookEdit: validates file_path against `AGENT_ALLOWED_PATHS`.
 pub fn handle_guard() -> Result<()> {
+    // A denial it cannot write exits non-zero, which the hook reads as a block.
     std::panic::set_hook(Box::new(|info| {
-        emit_denial(&format!(
+        let denial = emit_denial(&format!(
             "agent guard failed ({info}), so it denies the call."
         ));
-        std::process::exit(0);
+        std::process::exit(i32::from(denial.is_err()));
     }));
     let mut input = String::new();
     let reason = match std::io::stdin().read_to_string(&mut input) {
@@ -158,10 +159,10 @@ pub fn handle_guard() -> Result<()> {
         Ok(_) if input.trim().is_empty() => None,
         Ok(_) => judge_hook(&input),
     };
-    if let Some(reason) = reason {
-        emit_denial(&reason);
+    match reason {
+        Some(reason) => emit_denial(&reason).context("agent guard cannot write its denial"),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The reason to deny one PreToolUse payload, if any.
@@ -197,12 +198,9 @@ fn judge_hook(input: &str) -> Option<String> {
                 Value::String(command) => Some(command.clone()),
                 Value::Array(words) => words
                     .iter()
-                    .map(|w| {
-                        w.as_str()
-                            .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
-                    })
+                    .map(Value::as_str)
                     .collect::<Option<Vec<_>>>()
-                    .map(|words| words.join(" ")),
+                    .map(quote),
                 _ => None,
             };
             let Some(command) = command else {
@@ -222,8 +220,17 @@ pub struct DenyReason {
     pub reason: String,
 }
 
+/// Words quoted for the shell, joined by spaces.
+fn quote<'w>(words: impl IntoIterator<Item = &'w str>) -> String {
+    let quoted: Vec<String> = words
+        .into_iter()
+        .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
+        .collect();
+    quoted.join(" ")
+}
+
 /// Emit a denial JSON response to stdout.
-fn emit_denial(reason: &str) {
+fn emit_denial(reason: &str) -> std::io::Result<()> {
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -231,7 +238,9 @@ fn emit_denial(reason: &str) {
             "permissionDecisionReason": reason,
         }
     });
-    println!("{output}");
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{output}")?;
+    stdout.flush()
 }
 
 // ── File Path Sandboxing ────────────────────────────────
@@ -368,15 +377,17 @@ fn normalize_path(path: &Path) -> std::path::PathBuf {
 // ── Command Evaluation ──────────────────────────────────
 
 /// Judges a Bash command line under the built-ins and the policy files in
-/// force; the reason if it is denied. `cwd` is the hook's working directory.
+/// force; the reason if it is denied. `cwd` is the hook's working directory;
+/// without it, relative `rm` targets are not looked up on disk.
 pub fn evaluate_command(command: &str, cwd: Option<&Path>) -> Option<String> {
     let home = dirs::home_dir().map(|home| home.join(".claude/agent-guard.toml"));
     let paths: Vec<PathBuf> = home
         .into_iter()
         .chain([".claude/agent-guard.toml".into()])
         .collect();
+    let cwds: Vec<PathBuf> = cwd.map(Path::to_path_buf).into_iter().collect();
     match load_policy(&paths) {
-        Ok(rules) => Judge { rules: &rules, cwd }.script(command, 0),
+        Ok(rules) => Judge { rules: &rules }.script(command, 0, &cwds),
         Err(e) => Some(format!(
             "agent guard cannot load its policy: {e:#}. Fix or remove the file."
         )),
@@ -387,9 +398,8 @@ pub fn evaluate_command(command: &str, cwd: Option<&Path>) -> Option<String> {
 pub fn is_destructive(command: &str) -> bool {
     Judge {
         rules: &builtin_rules(),
-        cwd: None,
     }
-    .script(command, 0)
+    .script(command, 0, &[])
     .is_some()
 }
 
@@ -400,38 +410,70 @@ const KEYWORDS: &str = "! { } if then else elif fi do done while until esac";
 const GIT_VALUE_OPTIONS: &str =
     "-C -c --git-dir --work-tree --namespace --super-prefix --config-env --attr-source";
 
-/// meta's options that take the next word as their value.
-const META_VALUE_OPTIONS: &str = "-c --config -e --exclude -i --include -t --tag --fields --depth";
+/// The id of the rule for `rm` (and `find -delete`).
+const RM_RULE: &str = "meta.rm.dangerous_paths";
 
 /// Whether `word` is one of the space-separated `words`.
 fn one_of(words: &str, word: &str) -> bool {
     words.split(' ').any(|w| w == word)
 }
 
+fn cannot_parse(e: &str) -> String {
+    format!(
+        "agent guard cannot parse this command ({e}), so it cannot tell whether it is destructive. Write it without unclosed quotes or deep nesting."
+    )
+}
+
 struct Judge<'a> {
     rules: &'a [Rule],
-    cwd: Option<&'a Path>,
 }
 
 impl Judge<'_> {
-    /// The reason to deny a command line `depth` levels into `sh -c`, `eval` and the like.
-    fn script(&self, command: &str, depth: usize) -> Option<String> {
-        match crate::shell::parse(command, depth) {
-            Ok(cmds) => cmds.iter().find_map(|c| self.command(&c.words, c.stdin.as_deref(), depth)),
-            Err(e) => Some(format!(
-                "agent guard cannot parse this command ({e}), so it cannot tell whether it is destructive. Write it without unclosed quotes or deep nesting."
-            )),
-        }
+    /// The reason to deny a command line `depth` levels into `sh -c`, `eval`
+    /// and the like. `cwds` are the folders it may run in: the hook's, then
+    /// each literal `cd DIR` or `pushd DIR` in it.
+    fn script(&self, command: &str, depth: usize, cwds: &[PathBuf]) -> Option<String> {
+        let cmds = match crate::shell::parse(command, depth) {
+            Ok(cmds) => cmds,
+            Err(e) => return Some(cannot_parse(&e)),
+        };
+        let mut cwds = cwds.to_vec();
+        cmds.iter().find_map(|c| {
+            if let [cd, args @ ..] = c.words.as_slice() {
+                if cd == "cd" || cd == "pushd" {
+                    let dir = expand(
+                        args.iter()
+                            .find(|a| !a.starts_with('-'))
+                            .map_or("~", String::as_str),
+                    );
+                    let base = cwds.last().cloned();
+                    if let Some(base) = base.or_else(|| dir.is_absolute().then(PathBuf::new)) {
+                        cwds.push(base.join(dir));
+                    }
+                }
+            }
+            self.command(&c.words, c.stdin.as_deref(), depth, &cwds)
+        })
     }
 
     /// Unwraps one simple command to the program it runs, then applies the rules.
-    fn command(&self, mut words: &[String], stdin: Option<&str>, depth: usize) -> Option<String> {
+    fn command(
+        &self,
+        mut words: &[String],
+        stdin: Option<&str>,
+        depth: usize,
+        cwds: &[PathBuf],
+    ) -> Option<String> {
+        if let Err(e) = crate::shell::within(depth) {
+            return Some(cannot_parse(&e));
+        }
         let (name, args) = loop {
             while let [first, rest @ ..] = words {
-                if !is_assignment(first) && !one_of(KEYWORDS, first) {
-                    break;
-                }
-                words = rest;
+                words = match first.as_str() {
+                    "function" => rest.get(1..).unwrap_or_default(),
+                    w if is_assignment(w) || one_of(KEYWORDS, w) => rest,
+                    _ => break,
+                };
             }
             let [first, args @ ..] = words else {
                 return None;
@@ -439,14 +481,23 @@ impl Judge<'_> {
             let name = first.rsplit('/').next().unwrap_or(first);
             words = match name {
                 "sudo" | "doas" | "env" | "command" | "exec" | "nohup" | "nice" | "time"
-                | "timeout" | "setsid" | "stdbuf" => unwrap(name, args),
+                | "timeout" | "setsid" | "stdbuf" => match unwrap(name, args) {
+                    (rest, Some(split)) => {
+                        let line = format!("{split} {}", quote(rest.iter().map(String::as_str)));
+                        return self.script(&line, depth + 1, cwds);
+                    }
+                    (rest, None) => rest,
+                },
                 "meta" => match meta_command(args) {
                     Some(inner) => inner,
                     None => break (name, args),
                 },
-                "sh" | "bash" | "zsh" | "dash" => return self.shell(args, stdin, depth),
-                "eval" => return self.script(&args.join(" "), depth + 1),
-                "find" => return self.find_exec(args, depth),
+                "sh" | "bash" | "zsh" | "dash" => return self.shell(args, stdin, depth, cwds),
+                "eval" => return self.script(&args.join(" "), depth + 1, cwds),
+                "find" => match self.find_exec(args, depth, cwds) {
+                    Some(reason) => return Some(reason),
+                    None => break (name, args),
+                },
                 _ => break (name, args),
             };
         };
@@ -459,15 +510,16 @@ impl Judge<'_> {
                 };
                 normalized.extend(sub.iter().map(String::as_str));
                 sub.split_first()
-                    .and_then(|(sub, rest)| git_rule(sub, &Flags::new(rest)))
-            }
-            "rm" => {
-                normalized.extend(args.iter().map(String::as_str));
-                rm_rule(&Flags::new(args), self.cwd).then_some("meta.rm.dangerous_paths")
+                    .and_then(|(sub, rest)| git_rule(sub, rest))
             }
             _ => {
                 normalized.extend(args.iter().map(String::as_str));
-                None
+                let hit = match name {
+                    "rm" => rm_rule(args, cwds),
+                    "find" => finds_git(args) && args.iter().any(|a| a == "-delete"),
+                    _ => false,
+                };
+                hit.then_some(RM_RULE)
             }
         };
         let line = normalized.join(" ");
@@ -482,25 +534,28 @@ impl Judge<'_> {
         rule.map(|r| r.message.clone())
     }
 
-    /// `sh -c STR` judges STR; `sh` reading a heredoc judges the heredoc; a
-    /// script file can't be seen.
-    fn shell(&self, args: &[String], stdin: Option<&str>, depth: usize) -> Option<String> {
-        let mut dash_c = false;
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
-                args.next();
-            } else if arg.starts_with(['-', '+']) {
-                dash_c |= !arg.starts_with("--") && arg.contains('c');
-            } else {
-                return dash_c.then(|| self.script(arg, depth + 1)).flatten();
-            }
-        }
-        stdin.and_then(|script| self.script(script, depth + 1))
+    /// `sh -c STR` judges STR; `sh` reading a heredoc (or `sh -s ARGS`) judges
+    /// the heredoc; a script file can't be seen.
+    fn shell(
+        &self,
+        args: &[String],
+        stdin: Option<&str>,
+        depth: usize,
+        cwds: &[PathBuf],
+    ) -> Option<String> {
+        let f = Flags::new(args, "oO", "rcfile init-file", true);
+        let script = match args.get(f.rest) {
+            Some(arg) if f.has(Some('c'), "") => arg.as_str(),
+            Some(_) if !f.has(Some('s'), "") => return None,
+            _ => stdin?,
+        };
+        self.script(script, depth + 1, cwds)
     }
 
-    /// Judges each `-exec CMD … ;` of a `find`.
-    fn find_exec(&self, mut args: &[String], depth: usize) -> Option<String> {
+    /// Judges each `-exec CMD … ;` of a `find`, with `{}` as `.git` when the
+    /// find selects `.git` folders.
+    fn find_exec(&self, mut args: &[String], depth: usize, cwds: &[PathBuf]) -> Option<String> {
+        let git = finds_git(args);
         while let Some(at) = args
             .iter()
             .position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
@@ -510,8 +565,13 @@ impl Judge<'_> {
                 .iter()
                 .position(|a| a == ";" || a == "+")
                 .unwrap_or(cmd.len());
-            if let Some(reason) = self.command(cmd.get(..end).unwrap_or_default(), None, depth + 1)
-            {
+            let words: Vec<String> = cmd
+                .get(..end)
+                .unwrap_or_default()
+                .iter()
+                .map(|w| w.replace("{}", if git { ".git" } else { "{}" }))
+                .collect();
+            if let Some(reason) = self.command(&words, None, depth + 1, cwds) {
                 return Some(reason);
             }
             args = cmd.get(end..).unwrap_or_default();
@@ -527,48 +587,43 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// The command a wrapper such as `sudo -u x`, `env -i` or `timeout 5` runs.
-fn unwrap<'a>(wrapper: &str, args: &'a [String]) -> &'a [String] {
-    let value_options: &[&str] = match wrapper {
-        "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
-        "env" => &["-u", "-C", "-S"],
-        "nice" => &["-n"],
-        "timeout" => &["-s", "-k"],
-        "stdbuf" => &["-i", "-o", "-e"],
-        _ => &[],
+/// The command a wrapper such as `sudo -u x`, `env -i` or `timeout 5` runs,
+/// and the string `env -S` splits into more words in front of it.
+fn unwrap<'a>(wrapper: &str, args: &'a [String]) -> (&'a [String], Option<&'a str>) {
+    let (shorts, longs) = match wrapper {
+        "sudo" | "doas" => (
+            "ugCDhprtTU",
+            "user group close-from chdir host prompt role type",
+        ),
+        "env" => ("uCS", "unset chdir split-string"),
+        "nice" => ("n", "adjustment"),
+        "timeout" => ("sk", "signal kill-after"),
+        "stdbuf" => ("ioe", "input output error"),
+        "exec" => ("a", ""),
+        "time" => ("fo", "format output"),
+        _ => ("", ""),
     };
-    let mut i = 0;
-    while let Some(arg) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
-        i += match arg.as_str() {
-            "--" => break,
-            a if value_options.contains(&a) => 2,
-            _ => 1,
-        };
-    }
-    i += usize::from(args.get(i).is_some_and(|a| a == "--"));
-    i += usize::from(wrapper == "timeout");
-    args.get(i..).unwrap_or_default()
+    let f = Flags::new(args, shorts, longs, true);
+    let split = f.opts.iter().find_map(|(opt, value)| match opt {
+        Opt::Short('S') => *value,
+        Opt::Long(l) if "split-string".starts_with(l) => *value,
+        _ => None,
+    });
+    let split = split.filter(|_| wrapper == "env");
+    let skip = usize::from(wrapper == "timeout");
+    (args.get(f.rest + skip..).unwrap_or_default(), split)
 }
 
 /// What `meta [opts] exec [--] CMD` or `meta [opts] git …` runs in each repo.
 fn meta_command(args: &[String]) -> Option<&[String]> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        match arg.as_str() {
-            "exec" => {
-                let rest = args.get(i + 1..)?;
-                return Some(match rest {
-                    [dashes, inner @ ..] if dashes == "--" => inner,
-                    _ => rest,
-                });
-            }
-            "git" => return args.get(i..),
-            a if one_of(META_VALUE_OPTIONS, a) => i += 2,
-            a if a.starts_with('-') => i += 1,
-            _ => return None,
-        }
+    let longs = "config exclude include tag fields depth";
+    let rest = args.get(Flags::new(args, "ceit", longs, true).rest..)?;
+    match rest {
+        [exec, dashes, inner @ ..] if exec == "exec" && dashes == "--" => Some(inner),
+        [exec, inner @ ..] if exec == "exec" => Some(inner),
+        [git, ..] if git == "git" => Some(rest),
+        _ => None,
     }
-    None
 }
 
 /// git's subcommand and its arguments, after the global options; an error for
@@ -597,50 +652,108 @@ fn git_command(args: &[String]) -> Result<&[String], String> {
     Ok(args.get(i..).unwrap_or_default())
 }
 
-/// A command's arguments read the way git and GNU tools read them: short
-/// clusters split (`-Df`), `--x=v` is `--x`, everything after `--` is an operand.
+/// One option as written: a short letter or a long name.
+#[derive(Clone, Copy)]
+enum Opt<'a> {
+    Short(char),
+    Long(&'a str),
+}
+
+/// A command's arguments read the way git and getopt read them: short
+/// clusters split (`-Df`) and end at a letter that takes a value (`-ekeep`,
+/// `-e keep`); `--x=v`, and `--x v` for a long option that takes a value, are
+/// one option; everything after `--` is an operand. With `posix`, so is
+/// everything from the first operand on (`rest` is where that starts).
 struct Flags<'a> {
-    short: String,
-    long: Vec<&'a str>,
+    opts: Vec<(Opt<'a>, Option<&'a str>)>,
     operands: Vec<&'a str>,
+    rest: usize,
 }
 
 impl<'a> Flags<'a> {
-    fn new(args: &'a [String]) -> Self {
-        let mut flags = Flags {
-            short: String::new(),
-            long: Vec::new(),
+    /// `shorts` and the space-separated `longs` are the options that take a value.
+    fn new(args: &'a [String], shorts: &str, longs: &str, posix: bool) -> Self {
+        let mut f = Flags {
+            opts: Vec::new(),
             operands: Vec::new(),
+            rest: args.len(),
         };
-        let mut args = args.iter();
-        for arg in args.by_ref() {
+        let mut i = 0;
+        let next = |i: &mut usize| {
+            *i += 1;
+            args.get(*i - 1).map(String::as_str)
+        };
+        while let Some(arg) = next(&mut i) {
             if arg == "--" {
+                f.rest = i;
                 break;
             } else if let Some(long) = arg.strip_prefix("--") {
-                flags.long.push(long.split('=').next().unwrap_or(long));
-            } else if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
-                flags.short.push_str(short);
+                let (name, value) = long
+                    .split_once('=')
+                    .map_or((long, None), |(n, v)| (n, Some(v)));
+                let takes = value.is_none() && longs.split(' ').any(|l| l.starts_with(name));
+                f.opts
+                    .push((Opt::Long(name), if takes { next(&mut i) } else { value }));
+            } else if let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                for (at, c) in cluster.char_indices() {
+                    if !shorts.contains(c) {
+                        f.opts.push((Opt::Short(c), None));
+                        continue;
+                    }
+                    let attached = cluster.get(at + c.len_utf8()..).filter(|v| !v.is_empty());
+                    f.opts
+                        .push((Opt::Short(c), attached.or_else(|| next(&mut i))));
+                    break;
+                }
+            } else if posix {
+                f.rest = i - 1;
+                break;
             } else {
-                flags.operands.push(arg);
+                f.operands.push(arg);
             }
         }
-        flags.operands.extend(args.map(String::as_str));
-        flags
+        f.operands
+            .extend(args.iter().skip(f.rest).map(String::as_str));
+        f
     }
 
-    /// Whether `-short` or `--long` is given; a long flag may be abbreviated
-    /// to 3 or more characters, as git and getopt accept.
+    /// Whether `-short` or `--long` is given; any prefix of `long` counts, as
+    /// git and getopt accept a unique one and refuse an ambiguous one.
     fn has(&self, short: Option<char>, long: &str) -> bool {
-        short.is_some_and(|s| self.short.contains(s))
-            || self
-                .long
-                .iter()
-                .any(|l| *l == long || (l.len() >= 3 && long.starts_with(l)))
+        self.opts.iter().any(|(opt, _)| match *opt {
+            Opt::Short(c) => short == Some(c),
+            Opt::Long(l) => !l.is_empty() && long.starts_with(l),
+        })
+    }
+
+    /// Whether an option that makes a command safe is in force: only its
+    /// exact letter or full name counts, and a later `--no-…` cancels it.
+    fn exempt(&self, short: char, long: &str) -> bool {
+        self.opts.iter().fold(false, |on, (opt, _)| match *opt {
+            Opt::Short(c) if c == short => true,
+            Opt::Long(l) if l == long => true,
+            Opt::Long(l) => {
+                let no = l.strip_prefix("no-").filter(|n| !n.is_empty());
+                on && !no.is_some_and(|n| long.starts_with(n))
+            }
+            _ => on,
+        })
     }
 }
 
 /// The built-in rule a git subcommand breaks, if any.
-fn git_rule(sub: &str, f: &Flags) -> Option<&'static str> {
+fn git_rule(sub: &str, args: &[String]) -> Option<&'static str> {
+    let (shorts, longs) = match sub {
+        "push" => ("o", "push-option repo receive-pack exec"),
+        "clean" => ("e", "exclude"),
+        "checkout" => ("bB", "orphan conflict"),
+        "switch" => ("cC", "create force-create orphan conflict"),
+        "restore" => ("s", "source"),
+        "branch" => ("u", "set-upstream-to"),
+        "stash" => ("m", "message"),
+        _ => ("", ""),
+    };
+    let f = Flags::new(args, shorts, longs, false);
     let force = f.has(Some('f'), "force");
     let everything = f
         .operands
@@ -650,7 +763,7 @@ fn git_rule(sub: &str, f: &Flags) -> Option<&'static str> {
     let (id, hit) = match (sub, f.operands.first()) {
         ("push", _) => (
             "meta.git.force_push",
-            !f.has(Some('n'), "dry-run")
+            !f.exempt('n', "dry-run")
                 && (force
                     || f.has(None, "mirror")
                     || f.has(Some('d'), "delete")
@@ -659,12 +772,12 @@ fn git_rule(sub: &str, f: &Flags) -> Option<&'static str> {
         ("reset", _) => ("meta.git.reset_hard", f.has(None, "hard")),
         ("clean", _) => (
             "meta.git.clean_force",
-            force && f.has(Some('d'), "dirs") && !f.has(Some('n'), "dry-run"),
+            force && f.has(Some('d'), "dirs") && !f.exempt('n', "dry-run"),
         ),
         ("checkout", _) => ("meta.git.checkout_dot", force || everything),
         ("restore", _) => (
             "meta.git.checkout_dot",
-            everything && (f.has(Some('W'), "worktree") || !f.has(Some('S'), "staged")),
+            everything && (f.has(Some('W'), "worktree") || !f.exempt('S', "staged")),
         ),
         ("switch", _) => (
             "meta.git.checkout_dot",
@@ -672,7 +785,7 @@ fn git_rule(sub: &str, f: &Flags) -> Option<&'static str> {
         ),
         ("branch", _) => (
             "meta.git.branch_force_delete",
-            f.short.contains('D') || (force && f.has(Some('d'), "delete")),
+            f.has(Some('D'), "") || (force && f.has(Some('d'), "delete")),
         ),
         ("stash", Some(&"drop")) => ("meta.git.stash_drop", true),
         ("stash", Some(&"clear")) => ("meta.git.stash_clear", true),
@@ -681,23 +794,51 @@ fn git_rule(sub: &str, f: &Flags) -> Option<&'static str> {
     hit.then_some(id)
 }
 
-/// `rm -r` of `.git` or a folder holding one (looked up under `cwd`), or
-/// `rm -rf` of the workspace, home or root.
-fn rm_rule(f: &Flags, cwd: Option<&Path>) -> bool {
-    let force = f.has(Some('f'), "force");
+/// `rm -r` of `.git` (or a glob matching it), of a folder holding one (looked
+/// up from each of `cwds`), of `.meta`, or of the workspace, home or root.
+fn rm_rule(args: &[String], cwds: &[PathBuf]) -> bool {
+    let f = Flags::new(args, "", "", false);
     let dangerous = |p: &str| {
-        matches!(p, ".meta" | ".meta.yaml" | ".meta.yml")
-            || p.split('/')
+        let n = normalize(p);
+        let last = n.rsplit('/').next().unwrap_or_default();
+        holds_git_name(&n)
+            || matches!(last, ".meta" | ".meta.yaml" | ".meta.yml")
+            || n.split('/')
                 .all(|part| matches!(part, "" | "." | ".." | "~" | "$HOME" | "$PWD" | "*" | ".*"))
     };
-    (f.has(Some('r'), "recursive") || f.short.contains('R'))
-        && f.operands.iter().any(|p| {
-            let n = normalize(p);
-            n == ".git"
-                || n.ends_with("/.git")
-                || (force && dangerous(&n))
-                || cwd.is_some_and(|cwd| cwd.join(p).join(".git").exists())
-        })
+    let holds_git = |p: &str| {
+        let p = expand(p);
+        (p.is_absolute() && p.join(".git").exists())
+            || cwds.iter().any(|cwd| cwd.join(&p).join(".git").exists())
+    };
+    (f.has(Some('r'), "recursive") || f.has(Some('R'), ""))
+        && f.operands.iter().any(|p| dangerous(p) || holds_git(p))
+}
+
+/// Whether a `find` selects `.git` folders by name or path (`-name`, `-path`…).
+fn finds_git(args: &[String]) -> bool {
+    let test = |t: &str| t.starts_with('-') && (t.ends_with("name") || t.ends_with("path"));
+    args.windows(2)
+        .any(|w| matches!(w, [t, p] if test(t) && holds_git_name(p)))
+}
+
+/// Whether a part of `path` is `.git`, or a dot-glob (`.*`, `.g*`) that may
+/// match it.
+fn holds_git_name(path: &str) -> bool {
+    path.split('/')
+        .any(|part| part == ".git" || (part.starts_with('.') && part.contains(['*', '?', '['])))
+}
+
+/// `path` with a leading `~` or `$HOME` replaced by the home folder.
+fn expand(path: &str) -> PathBuf {
+    let rest = ["~", "$HOME"].iter().find_map(|h| {
+        path.strip_prefix(h)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+    });
+    match (rest, dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => path.into(),
+    }
 }
 
 /// A path with `.`, `name/..`, repeated and trailing slashes removed, lexically.
@@ -728,9 +869,8 @@ mod tests {
     fn builtin(command: &str) -> Option<String> {
         Judge {
             rules: &builtin_rules(),
-            cwd: None,
         }
-        .script(command, 0)
+        .script(command, 0, &[])
     }
 
     /// Every spelling of a refused operation: git global options, quoting,
@@ -738,7 +878,65 @@ mod tests {
     /// lexer cannot close.
     #[test]
     fn denies_every_spelling() {
+        let deep = format!("echo {}{}", "${".repeat(100_000), "}".repeat(100_000));
         let deny = [
+            deep.as_str(),
+            "find . -exec find . -exec find . -exec find . -exec find . -exec git status \\; \\; \\; \\; \\;",
+            "git reset --ha",
+            "git reset --h",
+            "git push --mi",
+            "git push --de origin x",
+            "git clean --fo -d",
+            "git switch --di main",
+            "rm --r --f ~",
+            "git clean -fd -enode_modules",
+            "git clean -fdx -e.env",
+            "git push -f -onx origin main",
+            "git restore -sSTABLE .",
+            "git push --dry-run --no-dry-run --force",
+            "git push -n --no-dry --force",
+            "git push --dry --force",
+            "sudo --user root rm -rf /",
+            "sudo -Eu root git push -f",
+            "env --unset X git reset --hard",
+            "env -iu X git reset --hard",
+            "env --chdir d git reset --hard",
+            "env -S 'git reset --hard'",
+            "env --split-string='git reset --hard'",
+            "env -iS'git reset' -- --hard",
+            "timeout --signal TERM 5 git reset --hard",
+            "timeout --kill-after 5 10 rm -rf .",
+            "nice --adjustment 5 git reset --hard",
+            "stdbuf --output L git reset --hard",
+            "exec -a x git reset --hard",
+            "meta -ri api git reset --hard",
+            "meta -Ai api exec -- git push -f",
+            "bash -s api <<'EOF'\ngit -C \"$1\" reset --hard\nEOF",
+            "bash --rcfile f -c 'git reset --hard'",
+            "bash --init-file f -c 'git reset --hard'",
+            "cat <<'EOF' |& sh\ngit reset --hard\nEOF",
+            "cat <<'EOF' |\ngit reset --hard\nEOF\nsh",
+            "cat <<'EOF' | (sh)\ngit reset --hard\nEOF",
+            "((x<<EOF))\ngit reset --hard\nEOF",
+            "echo $((1<<EOF))\ngit reset --hard\nEOF",
+            "echo $(( $(git reset --hard) + 1 ))",
+            "echo $((git reset --hard) | wc)",
+            "true\r# ; git reset --hard",
+            "echo ${x:-'}'}\ngit reset --hard\n#'",
+            "echo ${x:-\\\"}; git reset --hard #\"}",
+            "echo ${x:-'\"'}; git reset --hard #\"}",
+            "echo \"`git -C \\\"my dir\\\" reset --hard`\"",
+            "echo \"$(case x in a) git reset --hard ;; esac)\"",
+            "echo \"$(case x in a) echo esac;; b) git reset --hard;; esac)\"",
+            "function f { git reset --hard; }; f",
+            "rm -r *",
+            "rm -r .",
+            "rm -r .*",
+            "rm -rf .git/*",
+            "rm -rf api/.*",
+            "rm -rf .meta*",
+            "find . -name .git -exec rm -rf {} +",
+            "find . -path '*/.git/*' -delete",
             "git -C api push -f",
             "git -C api push --force origin main",
             "git push origin +main",
@@ -877,6 +1075,23 @@ mod tests {
             "echo ${x:-\"a b\"} $((1 + 2))",
             "cat <<EOF\n$(date) it's\nEOF",
             "jq '.a | .b' f.json",
+            "git checkout -bfix",
+            "git checkout -Bfix",
+            "git switch -cfix",
+            "git stash -m drop",
+            "git push -o :tag origin main",
+            "git push -odeploy origin main",
+            "echo ${x:-'\"'}",
+            "echo ${x:-\\\"}",
+            "echo \"${x:-'a}b'}\"",
+            "echo $((1<<2))",
+            "((x = 1 << 2))",
+            "echo \"$(case x in a) echo hi ;; esac)\"",
+            "f() { echo hi; }",
+            "timeout --foreground 5 git status",
+            "sudo --list",
+            "rm -rf build/*",
+            "find . -name '*.o' -delete",
         ];
         let denied: Vec<_> = allow
             .iter()
@@ -898,13 +1113,7 @@ mod tests {
             std::fs::write(&project, text).unwrap();
             let rules =
                 load_policy(&[user.clone(), project.clone()]).map_err(|e| format!("{e:#}"))?;
-            Ok::<_, String>(
-                Judge {
-                    rules: &rules,
-                    cwd: None,
-                }
-                .script(command, 0),
-            )
+            Ok::<_, String>(Judge { rules: &rules }.script(command, 0, &[]))
         };
         std::fs::write(&user, "schema_version = \"2\"\n[[rules]]\nid = \"meta.git.reset_hard\"\nmessage = \"user says no\"\n").unwrap();
         let custom = "schema_version = \"2\"\n[[rules]]\nid = \"custom.tf\"\ndeny = '^terraform destroy\\b'\nmessage = \"no tf\"\n";
@@ -947,9 +1156,13 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("api/.git")).unwrap();
         std::fs::create_dir_all(dir.path().join("plain")).unwrap();
         let cwd = dir.path().display().to_string();
-        let rm = |target: &str| {
-            serde_json::json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": format!("rm -r {target}")}}).to_string()
+        let bash = |cwd: &str, command: String| {
+            serde_json::json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}})
+                .to_string()
         };
+        let rm = |target: &str| bash(&cwd, format!("rm -r {target}"));
+        let home = dirs::home_dir().unwrap();
+        let ups = "../".repeat(home.components().count());
         let cases = [
             (r#"{"tool_name":"Bash","tool_input":{"command":"git push --force"}"#.to_string(), true),
             (r#"{"tool_name":"Bash","tool_input":{"command":"git push --force","file_path":5}}"#.into(), true),
@@ -962,10 +1175,21 @@ mod tests {
             (r#"{"tool_name":"Grep","tool_input":{"pattern":"git push --force"}}"#.into(), false),
             (rm("api"), true),
             (rm("plain"), false),
+            (bash("/", format!("cd {cwd} && rm -rf api")), true),
+            (bash("/", format!("cd -- {cwd}; rm -rf plain api")), true),
+            (bash("/", format!("pushd {cwd} && rm -rf plain")), false),
+            (bash("/", format!("(cd /) ; cd {cwd}/plain && rm -rf ../api")), true),
+            (bash(&cwd, "cd \"$X\" && rm -rf api".into()), true),
+            (bash("/", format!("rm -rf ~/{ups}{cwd}/api")), true),
+            (bash("/", format!("rm -rf $HOME/{ups}{cwd}/api")), true),
+            (bash("/", format!("rm -rf ${{HOME}}/{ups}{cwd}/api")), true),
+            (serde_json::json!({"tool_name": "Bash", "tool_input": {"command": format!("rm -r {cwd}/api")}}).to_string(), true),
         ];
-        for (input, denied) in cases {
-            assert_eq!(judge_hook(&input).is_some(), denied, "{input}");
-        }
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(input, denied)| judge_hook(input).is_some() != *denied)
+            .collect();
+        assert!(wrong.is_empty(), "wrong: {wrong:#?}");
     }
 
     // ── File path sandboxing ────────────────────────────

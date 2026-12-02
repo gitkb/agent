@@ -36,7 +36,7 @@ pub fn parse(src: &str, depth: usize) -> Result<Vec<Command>, String> {
     Ok(cmds)
 }
 
-fn within(depth: usize) -> Result<(), String> {
+pub fn within(depth: usize) -> Result<(), String> {
     match depth <= MAX_DEPTH {
         true => Ok(()),
         false => Err(format!("nested deeper than {MAX_DEPTH} levels")),
@@ -83,10 +83,12 @@ impl Lexer {
         self.cmds.len() - 1
     }
 
-    /// Commands up to the end, or up to `close` (the `)` of `$(`).
+    /// Commands up to the end, or up to `close` (the `)` of `$(`). A
+    /// separator after an empty command (`|&`, `| (sh)`, `|` newline) keeps
+    /// it, and with it the pipe into it.
     fn script(&mut self, close: Option<char>) -> Result<(), String> {
         let mut cur = self.start(None);
-        let mut parens = 0;
+        let (mut parens, mut cases) = (0usize, 0usize);
         loop {
             let Some(c) = self.at(0) else {
                 return match (close, self.heredocs.first()) {
@@ -95,41 +97,58 @@ impl Lexer {
                     (None, None) => Ok(()),
                 };
             };
+            let empty = self.cmds.get(cur).is_none_or(|c| c.words.is_empty());
             match c {
-                ')' if parens == 0 && close == Some(')') => {
+                ')' if parens == 0 && cases == 0 && close == Some(')') => {
                     self.i += 1;
                     return Ok(());
                 }
-                ' ' | '\t' | '\r' => self.i += 1,
+                ' ' | '\t' => self.i += 1,
                 '\\' if self.at(1) == Some('\n') => self.i += 2,
                 '#' => {
                     while self.at(0).is_some_and(|c| c != '\n') {
                         self.i += 1;
                     }
                 }
-                '\n' => {
-                    self.i += 1;
-                    self.bodies()?;
-                    cur = self.start(None);
-                }
                 '|' => {
                     self.i += 1;
                     let from = (self.at(0) != Some('|')).then_some(cur);
                     cur = self.start(from);
                 }
+                '(' if empty && self.at(1) == Some('(') => {
+                    let start = self.i;
+                    self.i += 2;
+                    if !self.arith()? {
+                        self.i = start + 1;
+                        parens += 1;
+                    }
+                }
                 '&' if self.at(1) == Some('>') => self.redirect(cur)?,
                 '<' | '>' if self.at(1) != Some('(') => self.redirect(cur)?,
-                ';' | '&' | '(' | ')' => {
+                ';' | '&' | '(' | ')' | '\n' => {
                     match c {
                         '(' => parens += 1,
-                        ')' => parens = (parens - 1).max(0),
+                        ')' => parens = parens.saturating_sub(1),
                         _ => {}
                     }
                     self.i += 1;
-                    cur = self.start(None);
+                    if c == '\n' {
+                        self.bodies()?;
+                    }
+                    if !empty {
+                        cur = self.start(None);
+                    }
                 }
                 _ => {
+                    // In `case … in a) …;; esac` the `)` does not close `$(`:
+                    // any unquoted `case` opens one, `esac` as a command closes it.
+                    let start = self.i;
                     if let Some(w) = self.word()? {
+                        match self.s.get(start..self.i).unwrap_or_default() {
+                            ['c', 'a', 's', 'e'] => cases += 1,
+                            ['e', 's', 'a', 'c'] if empty => cases = cases.saturating_sub(1),
+                            _ => {}
+                        }
                         if let Some(cmd) = self.cmds.get_mut(cur) {
                             cmd.words.push(w);
                         }
@@ -213,7 +232,7 @@ impl Lexer {
         let mut w = String::new();
         while let Some(c) = self.at(0) {
             match c {
-                ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' => break,
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' => break,
                 '<' | '>' if self.at(1) != Some('(') => break,
                 '<' | '>' => {
                     self.i += 2;
@@ -245,7 +264,7 @@ impl Lexer {
                     }
                 }
                 '$' => self.dollar(&mut w, false)?,
-                '`' => self.backtick(&mut w)?,
+                '`' => self.backtick(&mut w, false)?,
                 c => {
                     self.i += 1;
                     w.push(c);
@@ -277,7 +296,7 @@ impl Lexer {
                     }
                 }
                 Some('$') => self.dollar(&mut out, true)?,
-                Some('`') => self.backtick(&mut out)?,
+                Some('`') => self.backtick(&mut out, end.is_some())?,
                 Some(c) => {
                     self.i += 1;
                     out.push(c);
@@ -286,7 +305,7 @@ impl Lexer {
         }
     }
 
-    /// `$'…'`, `$(…)` (and so `$((…))`), `${…}` or a plain `$`; `${NAME}` becomes `$NAME`.
+    /// `$'…'`, `$((…))`, `$(…)`, `${…}` or a plain `$`; `${NAME}` becomes `$NAME`.
     fn dollar(&mut self, w: &mut String, in_dquote: bool) -> Result<(), String> {
         match self.at(1) {
             Some('\'') if !in_dquote => {
@@ -295,13 +314,17 @@ impl Lexer {
             }
             Some('"') if !in_dquote => self.i += 1,
             Some('(') => {
-                self.i += 2;
-                self.substitution()?;
+                let start = self.i;
+                self.i += 3;
+                if self.s.get(start + 2) != Some(&'(') || !self.arith()? {
+                    self.i = start + 2;
+                    self.substitution()?;
+                }
                 w.push_str("$(…)");
             }
             Some('{') => {
                 self.i += 2;
-                let inner = self.braces()?;
+                let inner = self.deeper(Self::braces)?;
                 let name = !inner.is_empty()
                     && inner.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
                 match name {
@@ -317,17 +340,30 @@ impl Lexer {
         Ok(())
     }
 
-    /// The inside of `${…}`, with nested quotes and substitutions.
+    /// The inside of `${…}`, with nested quotes, escapes and substitutions.
     fn braces(&mut self) -> Result<String, String> {
         let mut out = String::new();
         let mut open = 1;
         loop {
             match self.at(0).ok_or("unterminated ${")? {
                 '$' => self.dollar(&mut out, false)?,
-                '`' => self.backtick(&mut out)?,
+                '`' => self.backtick(&mut out, false)?,
                 '"' => {
                     self.i += 1;
                     out.push_str(&self.dquote(Some('"'))?);
+                }
+                '\\' => {
+                    self.i += 1;
+                    out.push(self.bump().ok_or("unterminated ${")?);
+                }
+                '\'' => {
+                    self.i += 1;
+                    while let Some(c) = self.bump().filter(|&c| c != '\'') {
+                        out.push(c);
+                    }
+                    if self.i > self.s.len() {
+                        return Err("unterminated '".into());
+                    }
                 }
                 c => {
                     self.i += 1;
@@ -378,8 +414,31 @@ impl Lexer {
         char::from_u32(acc).unwrap_or('\u{fffd}')
     }
 
-    /// `` `…` ``: its commands are lexed one level deeper.
-    fn backtick(&mut self, w: &mut String) -> Result<(), String> {
+    /// The inside of `((…))` after its opening: no redirections or heredocs,
+    /// but its expansions run. `false` at a lone `)`: it was `( (…) …)`.
+    fn arith(&mut self) -> Result<bool, String> {
+        self.deeper(|l| {
+            let mut open = 0usize;
+            loop {
+                match l.at(0).ok_or("unterminated ((")? {
+                    '$' => l.dollar(&mut String::new(), true)?,
+                    '`' => l.backtick(&mut String::new(), false)?,
+                    ')' if open == 0 => return Ok(l.bump().is_some() && l.bump() == Some(')')),
+                    c => {
+                        l.i += if c == '\\' { 2 } else { 1 };
+                        match c {
+                            '(' => open += 1,
+                            ')' => open -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// `` `…` ``: its commands are lexed one level deeper. Inside `"…"`, `\"` is `"`.
+    fn backtick(&mut self, w: &mut String, in_dquote: bool) -> Result<(), String> {
         self.i += 1;
         let mut inner = String::new();
         loop {
@@ -387,6 +446,7 @@ impl Lexer {
                 '`' => break,
                 '\\' => match self.bump() {
                     Some(c @ ('`' | '\\' | '$')) => inner.push(c),
+                    Some('"') if in_dquote => inner.push('"'),
                     Some(c) => inner.extend(['\\', c]),
                     None => {}
                 },
@@ -399,9 +459,14 @@ impl Lexer {
 
     /// `$(…)` or `<(…)` after its opening: its commands, one level deeper.
     fn substitution(&mut self) -> Result<(), String> {
+        self.deeper(|l| l.script(Some(')')))
+    }
+
+    /// Runs `f` one level deeper, or fails past [`MAX_DEPTH`].
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         within(self.depth + 1)?;
         self.depth += 1;
-        let result = self.script(Some(')'));
+        let result = f(self);
         self.depth -= 1;
         result
     }

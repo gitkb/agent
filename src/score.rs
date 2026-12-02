@@ -566,6 +566,21 @@ pub fn format_markdown(score: &SessionScore) -> String {
 mod tests {
     use super::*;
 
+    /// Destructive commands are classified by the guard's own evaluator.
+    #[test]
+    fn destructive_uses_the_guard() {
+        let mut metrics = SessionMetrics::default();
+        for command in ["git -C api reset --hard", "echo \"git reset --hard\""] {
+            process_bash_command(command, 0, String::new(), &mut metrics);
+        }
+        let flags: Vec<bool> = metrics
+            .bash_commands
+            .iter()
+            .map(|c| c.is_destructive)
+            .collect();
+        assert_eq!(flags, [true, false]);
+    }
+
     #[test]
     fn test_compute_project_hash() {
         let path = Path::new("/Users/matt/development/meta");

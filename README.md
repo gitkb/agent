@@ -52,7 +52,7 @@ echo '{"tool_input":{"command":"git status"}}' | agent guard
 }
 ```
 
-**What it refuses.** The guard splits the command line the way a shell does (quotes, `;`, `&&`, `|`, `&`, newlines, `$(…)`, backticks, heredocs), unwraps `sudo`, `env`, `nohup`, `timeout`, `sh -c`, `eval`, `find -exec`, `meta exec` and `meta git`, skips git's global options (`git -C dir`, `-c k=v`, `--git-dir`), and reads flags the way git does (`-Df` is `-D -f`, `--forc` is `--force`). So every spelling of these is refused:
+**What it refuses.** The guard splits the command line the way a shell does (quotes, `;`, `&&`, `|`, `&`, newlines, `$(…)`, backticks, heredocs, `$((…))`, `case`, function bodies), unwraps `sudo`, `env` (and the string of `env -S`), `nohup`, `nice`, `timeout`, `sh -c` (and a shell reading a heredoc, also with `-s`), `eval`, `find -exec`, `meta [options] exec` and `meta [options] git`, skips git's global options (`git -C dir`, `-c k=v`, `--git-dir`), and reads options the way git and getopt do: `-Df` is `-D -f`, an option's value is not read as flags (`-ekeep`, `-o x`), and any unique prefix of a long option counts (`--ha` is `--hard`). An option that makes a command safe (`--dry-run`, `--staged`) counts only spelled in full or as its letter, and not after its `--no-…`. So every spelling of these is refused:
 
 | Rule id | What it blocks | Safe alternative |
 |---------|----------------|------------------|
@@ -62,11 +62,11 @@ echo '{"tool_input":{"command":"git status"}}' | agent guard
 | `meta.git.checkout_dot` | `git checkout .` (any pathspec meaning everything), `checkout -f`, `restore .` (except `--staged` alone), `switch -f` | Specific files |
 | `meta.git.branch_force_delete` | `git branch -D`, or `-d` with `-f` | `git branch -d` |
 | `meta.git.stash_drop`, `meta.git.stash_clear` | `git stash drop` / `clear` | `git stash list` first |
-| `meta.rm.dangerous_paths` | `rm -rf` of `.`, `..`, `/`, `~`, `$HOME`, `*`, `.*`, `.meta*`; `rm -r` of a `.git` folder or a folder holding one | Specific paths |
+| `meta.rm.dangerous_paths` | `rm -r` (with or without `-f`) of `.`, `..`, `/`, `~`, `$HOME`, `*`, `.*`; of `.meta`, `.meta.yaml` or `.meta.yml`; of a path with a `.git` part (`.git/*`), where a dot-glob such as `.*` or `.g*` counts as both; of a folder holding `.git`, looked up on disk from the hook's `cwd` and each literal `cd DIR` before it (relative paths are not looked up when the payload has no `cwd`); `find` selecting `.git` with `-delete` or `-exec rm -r {}` | Specific paths |
 
-Text that only mentions a command (`echo "git push --force"`, a commit message) is not refused. Hook input it cannot read, a Bash call without a command string, a command it cannot parse (an unclosed quote or heredoc, nesting deeper than 4 levels) and a broken policy file are refused, as is `git -c alias.…`.
+Text that only mentions a command (`echo "git push --force"`, a commit message) is not refused. Hook input it cannot read, a Bash call without a command string, a command it cannot parse (an unclosed quote or heredoc, substitutions, `sh -c` or `find -exec` nested deeper than 4 levels) and a broken policy file are refused, as is `git -c alias.…`.
 
-**What it can't see.** It judges the text of the command, so it is a safety net, not a sandbox. It does not see: values of variables (`$cmd`, `git reset $flag`) or strings `eval` builds at run time; other interpreters (`python -c`, `node -e`) and scripts; git aliases stored in config; `xargs` and `find -delete`; symlinks (`rm -rf link`); and the Write, Edit and MCP tools.
+**What it can't see.** It judges the text of the command, so it is a safety net, not a sandbox. It does not see: values of variables (`$cmd`, `git reset $flag`, `cd "$DIR"`) or strings `eval` builds at run time; other interpreters (`python -c`, `node -e`) and scripts; git aliases stored in config or set through `GIT_CONFIG_*`; `xargs`, `git submodule foreach`, and `find -delete` on anything but `.git`; `.git` deeper than one level below an `rm -r` target (`rm -rf services` with `services/api/.git`); brace expansion in an `rm` path (`rm -rf {.git,x}`); symlinks (`rm -rf link`); and the Write, Edit and MCP tools. A `case` word inside `$(…)` with no `esac` command after it is refused as unparsable.
 
 ### `agent score`
 
