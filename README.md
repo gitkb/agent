@@ -52,17 +52,21 @@ echo '{"tool_input":{"command":"git status"}}' | agent guard
 }
 ```
 
-**Blocked patterns** (configurable via `.claude/agent-guard.toml`):
+**What it refuses.** The guard splits the command line the way a shell does (quotes, `;`, `&&`, `|`, `&`, newlines, `$(…)`, backticks, heredocs), unwraps `sudo`, `env`, `nohup`, `timeout`, `sh -c`, `eval`, `find -exec`, `meta exec` and `meta git`, skips git's global options (`git -C dir`, `-c k=v`, `--git-dir`), and reads flags the way git does (`-Df` is `-D -f`, `--forc` is `--force`). So every spelling of these is refused:
 
-| Pattern | What it blocks | Safe alternative |
+| Rule id | What it blocks | Safe alternative |
 |---------|----------------|------------------|
-| `git push --force` | Force push | `--force-with-lease` |
-| `git reset --hard` | Hard reset | `git stash` or commit first; `git reflog` |
-| `git clean -fd` | Clean force | `git clean -nd` (dry run) |
-| `git checkout .` | Checkout all | Specific files |
-| `git branch -D` | Force delete branch | `git branch -d` |
-| `git stash drop/clear` | Drop stashes | `git stash list` first |
-| `rm -rf .` / `*` / `.meta` | Dangerous rm | Specific paths |
+| `meta.git.force_push` | `git push` with `-f`/`--force` (even next to `--force-with-lease`), a `+refspec`, `--mirror`, `--delete` or `:branch` | `--force-with-lease` on its own |
+| `meta.git.reset_hard` | `git reset --hard` | `git stash` or commit first; `git reflog` |
+| `meta.git.clean_force` | `git clean` with both `-f` and `-d` | `git clean -nd` (dry run) |
+| `meta.git.checkout_dot` | `git checkout .` (any pathspec meaning everything), `checkout -f`, `restore .` (except `--staged` alone), `switch -f` | Specific files |
+| `meta.git.branch_force_delete` | `git branch -D`, or `-d` with `-f` | `git branch -d` |
+| `meta.git.stash_drop`, `meta.git.stash_clear` | `git stash drop` / `clear` | `git stash list` first |
+| `meta.rm.dangerous_paths` | `rm -rf` of `.`, `..`, `/`, `~`, `$HOME`, `*`, `.*`, `.meta*`; `rm -r` of a `.git` folder or a folder holding one | Specific paths |
+
+Text that only mentions a command (`echo "git push --force"`, a commit message) is not refused. Hook input it cannot read, a Bash call without a command string, a command it cannot parse (an unclosed quote or heredoc, nesting deeper than 4 levels) and a broken policy file are refused, as is `git -c alias.…`.
+
+**What it can't see.** It judges the text of the command, so it is a safety net, not a sandbox. It does not see: values of variables (`$cmd`, `git reset $flag`) or strings `eval` builds at run time; other interpreters (`python -c`, `node -e`) and scripts; git aliases stored in config; `xargs` and `find -delete`; symlinks (`rm -rf link`); and the Write, Edit and MCP tools.
 
 ### `agent score`
 
@@ -90,30 +94,27 @@ agent score --json
 
 ## Configuration
 
-### Guard patterns
+### Guard rules
 
-Create `.claude/agent-guard.toml` in your project to customize patterns:
+The built-in rules are in the binary. `~/.claude/agent-guard.toml` and then the project's `.claude/agent-guard.toml` change them by id; they never replace them. This file turns one built-in off and adds one rule:
 
 ```toml
-schema_version = "1.0"
+schema_version = "2"
 
-[[patterns]]
-id = "custom.my_pattern"
-priority = 100
-enabled = true
-matcher = { type = "regex", pattern = 'dangerous-command' }
-message = "This command is blocked because..."
+[[rules]]                       # turn a built-in off
+id = "meta.git.checkout_dot"
+enabled = false
+
+[[rules]]                       # add one
+id = "custom.no_tf_destroy"
+deny = '^terraform destroy\b'
+message = "Run terraform destroy yourself."
 ```
 
-**Pattern options:**
-- `id`: Unique identifier (namespaced recommended)
-- `priority`: Higher = checked first (default: 100)
-- `enabled`: Toggle pattern on/off
-- `matcher`: Currently only `regex` type supported
-- `validator`: Optional additional checks (`not_contains`, `flags_present`, `args_match_any`, `all_of`, `any_of`, `not`)
-- `message`: Shown to Claude when command is blocked
+- A built-in id may set only `enabled` and `message`.
+- A new id needs `deny`, a regex matched against each command's words after unwrapping (`sudo git -C x push` is matched as `git push`), and `message`.
 
-The guard reads the project file, else `~/.claude/agent-guard.toml`, else its built-in defaults. A file that exists but cannot be read or parsed denies every Bash command, with a reason naming the file, until it is fixed or removed.
+A file that exists but cannot be read, is not `schema_version = "2"` (a schema 1.0 `[[patterns]]` file must be rewritten as above), has an unknown key, a bad regex, a `deny` on a built-in id, a repeated id, or a new id without `deny` and `message` denies every Bash command, with a reason naming the file, until it is fixed or removed.
 
 ## Development
 

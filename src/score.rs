@@ -280,7 +280,7 @@ fn process_bash_command(
 ) {
     let is_git = command.contains("git");
     let is_meta_git = command.starts_with("meta git") || command.contains(" meta git ");
-    let is_destructive = is_destructive_command(command);
+    let is_destructive = crate::guard::is_destructive(command);
 
     // Metric 1: Meta-command ratio
     if is_git {
@@ -317,17 +317,6 @@ fn process_bash_command(
         is_destructive,
         timestamp,
     });
-}
-
-fn is_destructive_command(cmd: &str) -> bool {
-    // Reuse patterns from agent_guard.rs
-    cmd.contains("git push --force")
-        || cmd.contains("git push -f")
-        || cmd.contains("git reset --hard")
-        || cmd.contains("git clean -fd")
-        || cmd.contains("git clean -f -d")
-        || cmd.contains("git checkout .")
-        || cmd.contains("rm -rf")
 }
 
 // ── Scoring ─────────────────────────────────────────────
@@ -660,15 +649,6 @@ mod tests {
             &mut metrics,
         );
         assert_eq!(metrics.workspace_discovery_rank, Some(2));
-    }
-
-    #[test]
-    fn test_is_destructive_command() {
-        assert!(is_destructive_command("git push --force origin main"));
-        assert!(is_destructive_command("git reset --hard"));
-        assert!(is_destructive_command("rm -rf ."));
-        assert!(!is_destructive_command("git status"));
-        assert!(!is_destructive_command("meta git status"));
     }
 
     #[test]

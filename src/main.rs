@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 
 mod guard;
 mod score;
+mod shell;
 
 /// Claude Code agent toolkit
 #[derive(Parser)]
