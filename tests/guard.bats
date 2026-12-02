@@ -3,7 +3,7 @@
 # Integration tests for `agent guard`
 
 setup() {
-    AGENT_BIN="$BATS_TEST_DIRNAME/../target/debug/agent"
+    AGENT_BIN="${CARGO_TARGET_DIR:-$BATS_TEST_DIRNAME/../target}/debug/agent"
 
     if [ ! -f "$AGENT_BIN" ]; then
         cargo build --manifest-path "$BATS_TEST_DIRNAME/../Cargo.toml" --quiet
@@ -139,7 +139,7 @@ setup() {
     [[ "$output" == *"deny"* ]]
 }
 
-# ============ Graceful degradation ============
+# ============ Fail closed ============
 
 @test "guard handles empty stdin" {
     run bash -c 'echo "" | '"$AGENT_BIN"' guard'
@@ -147,22 +147,51 @@ setup() {
     [ -z "$output" ]
 }
 
-@test "guard handles malformed JSON" {
+@test "guard denies malformed JSON" {
     run bash -c 'echo "not json" | '"$AGENT_BIN"' guard'
     [ "$status" -eq 0 ]
-    [ -z "$output" ]
+    [[ "$output" == *"deny"* ]]
 }
 
-@test "guard handles missing tool_input" {
-    run bash -c 'echo '"'"'{"other":"field"}}'"'"' | '"$AGENT_BIN"' guard'
+@test "guard denies input without tool_input" {
+    run bash -c 'echo '"'"'{"other":"field"}'"'"' | '"$AGENT_BIN"' guard'
     [ "$status" -eq 0 ]
-    [ -z "$output" ]
+    [ "$(echo "$output" | jq -r .hookSpecificOutput.permissionDecision)" = deny ]
 }
 
-@test "guard handles missing command field" {
+@test "guard denies a Bash call without a command" {
     run bash -c 'echo '"'"'{"tool_input":{}}'"'"' | '"$AGENT_BIN"' guard'
     [ "$status" -eq 0 ]
-    [ -z "$output" ]
+    [[ "$output" == *"deny"* ]]
+}
+
+@test "guard denies every Bash call while the policy file is broken" {
+    cd "$BATS_TEST_TMPDIR"
+    mkdir -p .claude
+    printf 'schema_version = "1.0"\n[[patterns]]\nid = "x"\n' > .claude/agent-guard.toml
+    run bash -c 'echo '"'"'{"tool_input":{"command":"git status"}}'"'"' | HOME="$PWD" '"$AGENT_BIN"' guard'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"deny"* ]]
+    [[ "$output" == *"agent-guard.toml"* ]]
+}
+
+# ============ End to end through meta's hook ============
+
+@test "meta's PreToolUse hook stops git -C api reset --hard before it destroys an unpushed commit" {
+    cd "$BATS_TEST_TMPDIR"
+    export HOME="$PWD" GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+    export PATH="$(dirname "$AGENT_BIN"):$PATH"
+    git init -q --bare -b main r.git
+    git clone -q r.git api 2>/dev/null
+    (cd api && echo a > a && git add a && git commit -qm init && git push -q origin main \
+        && echo c > CANARY && git add CANARY && git commit -qm CANARY)
+    # The hook command `meta init skills` writes (meta_cli/src/init.rs).
+    HOOK="agent --help 2>/dev/null | grep -q 'Claude Code agent toolkit' && agent guard; exit 0"
+    C='git -C api reset --hard origin/main'
+    out=$(printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$C" | sh -c "$HOOK")
+    [[ "$out" == *'"permissionDecision":"deny"'* ]]
+    [ -z "$out" ] && sh -c "$C"
+    [ -f api/CANARY ]
 }
 
 # ============ JSON output structure ============

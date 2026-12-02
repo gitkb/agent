@@ -2,395 +2,216 @@
 //! Claude Code PreToolUse hooks.
 //!
 //! Reads hook JSON from stdin, evaluates the tool input, and returns structured
-//! JSON to block or allow execution. No LLM evaluation — pure pattern matching
-//! in Rust.
+//! JSON to block or allow execution. No LLM evaluation: the command is lexed
+//! (`crate::shell`) and judged by its arguments, in Rust.
 //!
 //! Two modes:
-//! - **Bash guard**: Evaluates Bash commands for destructive patterns (always active).
+//! - **Bash guard**: Evaluates Bash commands for destructive operations (always active).
 //! - **File path sandbox**: When `AGENT_ALLOWED_PATHS` is set, restricts Edit/Write/Read/
 //!   NotebookEdit tools to allowed directory prefixes. Inactive in interactive mode.
 //!
-//! Configuration is loaded from `.claude/agent-guard.toml` (project-level) or
-//! `~/.claude/agent-guard.toml` (user-level), with embedded defaults as fallback.
+//! The built-in rules live in this file. `~/.claude/agent-guard.toml` and then
+//! `.claude/agent-guard.toml` can turn them off, reword them, or add regex
+//! rules, by id. Anything the guard cannot read or parse denies the command.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::path::Path;
-use std::sync::OnceLock;
+use serde::Deserialize;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-// ── Configuration ───────────────────────────────────────
+// ── Policy ──────────────────────────────────────────────
 
-/// Default agent guard configuration embedded in the binary.
-const DEFAULT_CONFIG: &str = include_str!("../.claude/agent-guard.toml");
+/// The built-in rules: id, and the reason shown when it denies.
+const BUILTINS: [(&str, &str); 8] = [
+    ("meta.git.force_push", "git push with --force, -f, a +refspec, --mirror, --delete or :branch rewrites or deletes remote branches; commits it drops may exist nowhere else. Safer alternatives:\n- git push --force-with-lease (on its own, without --force) refuses if the remote moved\n- git fetch, then git branch backup/<name> origin/<branch> to keep the remote tip"),
+    ("meta.git.reset_hard", "git reset --hard destroys uncommitted work. Safer alternatives:\n- Commit, or git stash push -u -m <msg>, to keep the work first\n- git reflog to find and go back to an earlier commit (commits only)"),
+    ("meta.git.clean_force", "git clean -fd removes untracked files and directories permanently. Safer alternatives:\n- git clean -nd (dry run: preview what would be removed)\n- git stash push -u -m <msg> to keep untracked files instead"),
+    ("meta.git.checkout_dot", "git checkout ., checkout -f, restore . and switch -f throw away every uncommitted change. Safer alternatives:\n- git checkout -- <specific-file> (target specific files)\n- git stash push -m <msg> to keep the changes instead"),
+    ("meta.git.branch_force_delete", "git branch -D force-deletes a branch, losing commits that are merged nowhere. Safer alternatives:\n- git branch -d <branch> (safe delete: only works if merged)\n- git branch -v to check merge status first\n- git branch backup/<name> <branch> first to keep its commits"),
+    ("meta.git.stash_drop", "git stash drop permanently removes a stash entry. Safer alternatives:\n- git stash list to review what will be dropped\n- git stash show <stash> to inspect contents first\n- git stash apply <stash> instead of pop (preserves the stash)"),
+    ("meta.git.stash_clear", "git stash clear removes ALL stash entries permanently. Safer alternatives:\n- git stash list to review what will be cleared\n- git stash drop <stash> to remove specific entries one at a time"),
+    ("meta.rm.dangerous_paths", "rm -r on ., .., /, ~, $HOME, *, .meta, a .git folder or a folder holding one destroys repos and the work in them. Safer alternatives:\n- Remove specific files or build folders instead\n- Commit and push work you want to keep first"),
+];
 
-/// Compiled patterns loaded once per process, or the load error that denies
-/// every command while the policy file is broken.
-static CACHED_PATTERNS: OnceLock<Result<Vec<CompiledPattern>, String>> = OnceLock::new();
+/// How to write a policy file, for the error a bad one gives.
+const POLICY_HELP: &str = "the guard reads schema_version = \"2\" with [[rules]] entries: \
+a built-in id (such as meta.git.checkout_dot) may set only enabled and message; a new id \
+needs deny = '<regex>' (matched against each command's words) and message. A schema 1.0 \
+[[patterns]] file must be rewritten that way (see the agent README)";
 
-/// Agent guard configuration structure (versioned schema).
-/// Fields `schema_version` and `metadata` are deserialized for forward compat
-/// and future schema migration; only `patterns` is actively used today.
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-pub struct GuardConfig {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: String,
-    #[serde(default)]
-    pub metadata: Option<ConfigMetadata>,
-    #[serde(default)]
-    pub patterns: Vec<PatternDefinition>,
-}
-
-/// Metadata about the configuration file (reserved for future tooling).
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-pub struct ConfigMetadata {
-    pub source: String,
-    pub version: String,
-    pub description: Option<String>,
-}
-
-/// Pattern definition from configuration.
-#[derive(Debug, Clone, Deserialize)]
-pub struct PatternDefinition {
-    pub id: String,
-    #[serde(default = "default_priority")]
-    pub priority: u32,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-    pub matcher: MatcherConfig,
-    #[serde(default)]
-    pub validator: Option<ValidatorConfig>,
-    pub message: String,
-}
-
-/// Matcher configuration (currently only regex, extensible for future types).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum MatcherConfig {
-    #[serde(rename = "regex")]
-    Regex { pattern: String },
-}
-
-/// Validator configuration for additional pattern checks.
-/// Validators are composable and can express complex logic without hardcoding.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum ValidatorConfig {
-    /// Reject if segment contains a specific substring
-    #[serde(rename = "not_contains")]
-    NotContains { value: String },
-
-    /// Ensure all specified flags are present after a command
-    #[serde(rename = "flags_present")]
-    FlagsPresent { command: String, flags: Vec<String> },
-
-    /// Check if any command arguments match values in a list
-    #[serde(rename = "args_match_any")]
-    ArgsMatchAny {
-        command: String,
-        values: Vec<String>,
-    },
-
-    /// All sub-validators must pass
-    #[serde(rename = "all_of")]
-    AllOf { validators: Vec<ValidatorConfig> },
-
-    /// At least one sub-validator must pass
-    #[serde(rename = "any_of")]
-    AnyOf { validators: Vec<ValidatorConfig> },
-
-    /// Negate the result of a sub-validator
-    #[serde(rename = "not")]
-    Not { validator: Box<ValidatorConfig> },
-}
-
-/// Compiled pattern ready for evaluation.
-/// Regex is compiled once during initialization and cached for the process lifetime.
-struct CompiledPattern {
+/// A rule in force: a built-in (no `deny`) or a policy file's regex rule.
+struct Rule {
     id: String,
-    priority: u32,
-    regex: Regex,
+    enabled: bool,
     message: String,
-    validator: Option<ValidatorConfig>,
+    deny: Option<Regex>,
 }
 
-fn default_schema_version() -> String {
-    "1.0".to_string()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyFile {
+    #[serde(default)]
+    rules: Vec<RuleEntry>,
 }
 
-fn default_priority() -> u32 {
-    100
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleEntry {
+    id: String,
+    enabled: Option<bool>,
+    message: Option<String>,
+    deny: Option<String>,
 }
 
-fn default_enabled() -> bool {
-    true
-}
-
-// ── Validator Implementation ────────────────────────────
-
-/// Execute a validator configuration against a command segment.
-fn execute_validator(segment: &str, validator: &ValidatorConfig) -> bool {
-    match validator {
-        ValidatorConfig::NotContains { value } => !segment.contains(value.as_str()),
-
-        ValidatorConfig::FlagsPresent { command, flags } => {
-            validate_flags_present(segment, command, flags)
-        }
-
-        ValidatorConfig::ArgsMatchAny { command, values } => {
-            validate_args_match_any(segment, command, values)
-        }
-
-        ValidatorConfig::AllOf { validators } => {
-            validators.iter().all(|v| execute_validator(segment, v))
-        }
-
-        ValidatorConfig::AnyOf { validators } => {
-            validators.iter().any(|v| execute_validator(segment, v))
-        }
-
-        ValidatorConfig::Not { validator } => !execute_validator(segment, validator),
-    }
-}
-
-/// Check if all specified flags are present after a command.
-fn validate_flags_present(segment: &str, command: &str, required_flags: &[String]) -> bool {
-    let words: Vec<&str> = segment.split_whitespace().collect();
-    let cmd_pos = match words.iter().position(|w| *w == command) {
-        Some(pos) => pos,
-        None => return false,
-    };
-
-    // Collect all flag characters after the command
-    let mut flag_chars = String::new();
-    for word in &words[cmd_pos + 1..] {
-        if word.starts_with('-') && !word.starts_with("--") {
-            flag_chars.push_str(&word[1..]); // Strip leading '-'
-        }
-    }
-
-    // Check that all required flags are present
-    required_flags
+fn builtin_rules() -> Vec<Rule> {
+    BUILTINS
         .iter()
-        .all(|flag| flag.chars().all(|c| flag_chars.contains(c)))
+        .map(|(id, message)| Rule {
+            id: id.to_string(),
+            enabled: true,
+            message: message.to_string(),
+            deny: None,
+        })
+        .collect()
 }
 
-/// Check if any arguments after a command match values in a list.
-fn validate_args_match_any(segment: &str, command: &str, values: &[String]) -> bool {
-    let words: Vec<&str> = segment.split_whitespace().collect();
-    let cmd_pos = match words.iter().position(|w| *w == command) {
-        Some(pos) => pos,
-        None => return false,
-    };
-
-    // Check arguments after the command (skip flags)
-    for word in &words[cmd_pos + 1..] {
-        if word.starts_with('-') {
-            continue; // Skip flags
-        }
-
-        // Normalize path for comparison
-        let normalized = word.trim_end_matches('/');
-        let normalized = if normalized.is_empty() {
-            word // Keep original if it becomes empty (like "/")
-        } else {
-            normalized
-        };
-
-        if values.iter().any(|v| v == normalized || v == word) {
-            return true;
-        }
-    }
-
-    false
-}
-
-impl GuardConfig {
-    /// Load configuration from the hierarchy: project → user → embedded defaults.
-    ///
-    /// A missing file falls through to the next level; a file that exists but
-    /// cannot be read or parsed is an error naming its path.
-    pub fn load() -> Result<Self> {
-        if let Some(config) = Self::load_from_file(Path::new(".claude/agent-guard.toml"))? {
-            return Ok(config);
-        }
-        // No home directory means there is no user-level policy to read.
-        if let Some(home) = dirs::home_dir() {
-            if let Some(config) = Self::load_from_file(&home.join(".claude/agent-guard.toml"))? {
-                return Ok(config);
-            }
-        }
-        Self::load_from_embedded()
-    }
-
-    /// Load config from embedded default string.
-    fn load_from_embedded() -> Result<Self> {
-        toml::from_str(DEFAULT_CONFIG).context("embedded guard policy is invalid TOML")
-    }
-
-    /// Load config from a specific file path; `Ok(None)` only when it does not exist.
-    fn load_from_file(path: &Path) -> Result<Option<Self>> {
-        let contents = match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+/// The built-ins, overridden by id by each of `paths` that exists, in order.
+/// A file that exists but cannot be read or used is an error naming it.
+fn load_policy(paths: &[PathBuf]) -> Result<Vec<Rule>> {
+    let mut rules = builtin_rules();
+    for path in paths {
+        let text = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             read => read.with_context(|| format!("cannot read guard policy {}", path.display()))?,
         };
-        toml::from_str(&contents)
-            .map(Some)
-            .with_context(|| format!("invalid guard policy {}", path.display()))
+        merge(&mut rules, &text)
+            .with_context(|| format!("invalid guard policy {}", path.display()))?;
     }
+    Ok(rules)
+}
 
-    /// Compile patterns from configuration into regex matchers.
-    /// Returns compiled patterns sorted by priority (highest first).
-    fn compile_patterns(self) -> Vec<CompiledPattern> {
-        let mut compiled = Vec::new();
-
-        for pattern_def in self.patterns {
-            if !pattern_def.enabled {
-                continue; // Skip disabled patterns
-            }
-
-            let MatcherConfig::Regex { pattern: regex_str } = &pattern_def.matcher;
-
-            let regex = match Regex::new(regex_str) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!(
-                        "[agent-guard] WARNING: Failed to compile regex for pattern '{}': {}",
-                        pattern_def.id, e
-                    );
-                    continue;
-                }
-            };
-
-            compiled.push(CompiledPattern {
-                id: pattern_def.id,
-                priority: pattern_def.priority,
-                regex,
-                message: pattern_def.message,
-                validator: pattern_def.validator,
-            });
+fn merge(rules: &mut Vec<Rule>, text: &str) -> Result<()> {
+    let mut table: toml::Table = toml::from_str(text)?;
+    let version = table.remove("schema_version");
+    if version.as_ref().and_then(toml::Value::as_str) != Some("2") {
+        bail!("{POLICY_HELP}");
+    }
+    let file: PolicyFile = toml::Value::Table(table).try_into()?;
+    let mut seen = std::collections::HashSet::new();
+    for entry in file.rules {
+        let id = entry.id;
+        if !seen.insert(id.clone()) {
+            bail!("rule {id} appears twice");
         }
-
-        // Sort by priority (highest first)
-        compiled.sort_by_key(|a| std::cmp::Reverse(a.priority));
-
-        compiled
+        let deny = entry.deny.as_deref().map(Regex::new).transpose();
+        let deny = deny.with_context(|| format!("rule {id}: bad deny regex"))?;
+        match rules.iter_mut().find(|r| r.id == id) {
+            Some(rule) if rule.deny.is_none() && deny.is_some() => {
+                bail!("rule {id} is built in: it may set only enabled and message")
+            }
+            Some(rule) => {
+                rule.deny = deny.or(rule.deny.take());
+                rule.enabled = entry.enabled.unwrap_or(rule.enabled);
+                rule.message = entry.message.unwrap_or(std::mem::take(&mut rule.message));
+            }
+            None => {
+                let (Some(deny), Some(message)) = (deny, entry.message) else {
+                    bail!("rule {id} is new: it needs deny and message; {POLICY_HELP}")
+                };
+                let enabled = entry.enabled.unwrap_or(true);
+                rules.push(Rule {
+                    id,
+                    enabled,
+                    message,
+                    deny: Some(deny),
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 // ── Public API ──────────────────────────────────────────
 
-/// Entry point for `meta agent guard`.
+/// Entry point for `agent guard`.
 ///
 /// Reads PreToolUse hook JSON from stdin, evaluates the tool input,
 /// prints denial JSON to stdout if blocked, exits silently if safe.
+/// Every failure, a panic included, prints a denial and exits 0.
 ///
-/// For Bash tools: checks command against destructive patterns.
+/// For Bash tools: judges the command by its arguments.
 /// For Edit/Write/Read/NotebookEdit: validates file_path against `AGENT_ALLOWED_PATHS`.
 pub fn handle_guard() -> Result<()> {
+    // A denial it cannot write exits non-zero, which the hook reads as a block.
+    std::panic::set_hook(Box::new(|info| {
+        let denial = emit_denial(&format!(
+            "agent guard failed ({info}), so it denies the call."
+        ));
+        std::process::exit(i32::from(denial.is_err()));
+    }));
     let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-
-    let hook_input: HookInput = match serde_json::from_str(trimmed) {
-        Ok(hi) => hi,
-        Err(_) => return Ok(()), // Malformed input — allow
+    let reason = match std::io::stdin().read_to_string(&mut input) {
+        Err(e) => Some(format!(
+            "agent guard cannot read its input ({e}), so it denies the call."
+        )),
+        Ok(_) if input.trim().is_empty() => None,
+        Ok(_) => judge_hook(&input),
     };
+    match reason {
+        Some(reason) => emit_denial(&reason).context("agent guard cannot write its denial"),
+        None => Ok(()),
+    }
+}
 
-    let tool_name = hook_input.tool_name.as_deref().unwrap_or("");
-
-    // File-path tools: validate ALL path fields against allowed directories.
-    // Both file_path and notebook_path are checked when present, preventing
-    // bypass via a payload that smuggles a second path field.
-    if matches!(tool_name, "Edit" | "Write" | "Read" | "NotebookEdit") {
-        let paths: Vec<&String> = hook_input
-            .tool_input
-            .as_ref()
-            .map(|ti| {
-                let mut v = Vec::new();
-                if let Some(fp) = ti.file_path.as_ref() {
-                    v.push(fp);
-                }
-                if let Some(np) = ti.notebook_path.as_ref() {
-                    v.push(np);
-                }
-                v
-            })
-            .unwrap_or_default();
-
-        if paths.is_empty() {
-            // When sandboxing is active, deny file-path tools with no path
-            // to prevent bypass via malformed payloads
-            if std::env::var_os("AGENT_ALLOWED_PATHS").is_some_and(|v| !v.is_empty()) {
-                emit_denial(format!(
-                    "{} blocked: no file path provided for sandboxed tool.",
-                    tool_name
-                ))?;
+/// The reason to deny one PreToolUse payload, if any.
+fn judge_hook(input: &str) -> Option<String> {
+    let Ok(hook) = serde_json::from_str::<Value>(input) else {
+        return Some(
+            "agent guard cannot read the hook input (not JSON), so it denies the call.".into(),
+        );
+    };
+    let tool = hook["tool_name"].as_str().unwrap_or_default();
+    let tool_input = &hook["tool_input"];
+    match tool.to_ascii_lowercase().as_str() {
+        "edit" | "write" | "read" | "notebookedit" => {
+            // Every path field present is checked, so a second one can't smuggle a path past.
+            let paths: Vec<&str> = ["file_path", "notebook_path"]
+                .iter()
+                .filter(|key| !tool_input[**key].is_null())
+                .map(|key| tool_input[*key].as_str().unwrap_or_default())
+                .collect();
+            if paths.is_empty() {
+                let sandboxed =
+                    std::env::var_os("AGENT_ALLOWED_PATHS").is_some_and(|v| !v.is_empty());
+                return sandboxed
+                    .then(|| format!("{tool} blocked: no file path provided for sandboxed tool."));
             }
-        } else {
-            for fp in &paths {
-                if let Some(denial) = evaluate_file_path(tool_name, fp) {
-                    emit_denial(denial.reason)?;
-                    break;
-                }
-            }
+            paths
+                .iter()
+                .find_map(|p| evaluate_file_path(tool, p))
+                .map(|d| d.reason)
         }
-        return Ok(());
+        "" | "bash" | "shell" => {
+            let command = match &tool_input["command"] {
+                Value::String(command) => Some(command.clone()),
+                Value::Array(words) => words
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .map(quote),
+                _ => None,
+            };
+            let Some(command) = command else {
+                return Some(format!(
+                    "agent guard found no command string in this {tool} call, so it denies it."
+                ));
+            };
+            evaluate_command(&command, hook["cwd"].as_str().map(Path::new))
+        }
+        _ => None,
     }
-
-    // Only evaluate Bash tool for destructive command patterns
-    if !matches!(tool_name, "" | "Bash") {
-        return Ok(());
-    }
-
-    let command = match parse_command(&input) {
-        Some(cmd) => cmd,
-        None => return Ok(()), // No command to evaluate — allow
-    };
-
-    if let Some(denial) = evaluate_command(&command) {
-        emit_denial(denial.reason)?;
-    }
-
-    Ok(())
-}
-
-// ── Types ───────────────────────────────────────────────
-
-#[derive(Deserialize)]
-struct HookInput {
-    tool_name: Option<String>,
-    tool_input: Option<ToolInput>,
-}
-
-#[derive(Deserialize)]
-struct ToolInput {
-    command: Option<String>,
-    file_path: Option<String>,
-    notebook_path: Option<String>,
-}
-
-#[derive(Serialize)]
-struct HookOutput {
-    #[serde(rename = "hookSpecificOutput")]
-    hook_specific_output: HookSpecificOutput,
-}
-
-#[derive(Serialize)]
-struct HookSpecificOutput {
-    #[serde(rename = "hookEventName")]
-    hook_event_name: String,
-    #[serde(rename = "permissionDecision")]
-    permission_decision: String,
-    #[serde(rename = "permissionDecisionReason")]
-    permission_decision_reason: String,
 }
 
 /// A denial reason returned when a destructive pattern is detected.
@@ -399,17 +220,27 @@ pub struct DenyReason {
     pub reason: String,
 }
 
+/// Words quoted for the shell, joined by spaces.
+fn quote<'w>(words: impl IntoIterator<Item = &'w str>) -> String {
+    let quoted: Vec<String> = words
+        .into_iter()
+        .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
+        .collect();
+    quoted.join(" ")
+}
+
 /// Emit a denial JSON response to stdout.
-fn emit_denial(reason: String) -> Result<()> {
-    let output = HookOutput {
-        hook_specific_output: HookSpecificOutput {
-            hook_event_name: "PreToolUse".to_string(),
-            permission_decision: "deny".to_string(),
-            permission_decision_reason: reason,
-        },
-    };
-    println!("{}", serde_json::to_string(&output)?);
-    Ok(())
+fn emit_denial(reason: &str) -> std::io::Result<()> {
+    let output = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    });
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{output}")?;
+    stdout.flush()
 }
 
 // ── File Path Sandboxing ────────────────────────────────
@@ -543,147 +374,574 @@ fn normalize_path(path: &Path) -> std::path::PathBuf {
     normalized
 }
 
-// ── Input Parsing ───────────────────────────────────────
-
-/// Extract the command string from hook JSON input.
-/// Returns None if input is empty, malformed, or missing the command field.
-fn parse_command(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let hook_input: HookInput = serde_json::from_str(trimmed).ok()?;
-    let command = hook_input.tool_input?.command?;
-    if command.trim().is_empty() {
-        return None;
-    }
-    Some(command)
-}
-
 // ── Command Evaluation ──────────────────────────────────
 
-/// Evaluate a command string for destructive patterns.
-/// Returns a DenyReason if the command should be blocked or the policy cannot
-/// be loaded, None if safe.
-///
-/// Patterns are loaded and compiled once, then cached for the lifetime of the process.
-pub fn evaluate_command(command: &str) -> Option<DenyReason> {
-    let patterns = CACHED_PATTERNS.get_or_init(|| {
-        GuardConfig::load()
-            .map(GuardConfig::compile_patterns)
-            .map_err(|e| format!("{e:#}").trim_end().to_string())
-    });
-    let patterns = match patterns {
-        Ok(patterns) => patterns,
-        Err(e) => {
-            return Some(DenyReason {
-                reason: format!("agent guard cannot load its policy: {e}. Fix or remove the file."),
-            })
-        }
-    };
-
-    for segment in split_compound_command(command) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(denial) = evaluate_segment(trimmed, patterns) {
-            return Some(denial);
-        }
+/// Judges a Bash command line under the built-ins and the policy files in
+/// force; the reason if it is denied. `cwd` is the hook's working directory;
+/// without it, relative `rm` targets are not looked up on disk.
+pub fn evaluate_command(command: &str, cwd: Option<&Path>) -> Option<String> {
+    let home = dirs::home_dir().map(|home| home.join(".claude/agent-guard.toml"));
+    let paths: Vec<PathBuf> = home
+        .into_iter()
+        .chain([".claude/agent-guard.toml".into()])
+        .collect();
+    let cwds: Vec<PathBuf> = cwd.map(Path::to_path_buf).into_iter().collect();
+    match load_policy(&paths) {
+        Ok(rules) => Judge { rules: &rules }.script(command, 0, &cwds),
+        Err(e) => Some(format!(
+            "agent guard cannot load its policy: {e:#}. Fix or remove the file."
+        )),
     }
-    None
 }
 
-/// Evaluate a single command segment using compiled regex patterns.
-fn evaluate_segment(segment: &str, patterns: &[CompiledPattern]) -> Option<DenyReason> {
-    for pattern in patterns {
-        if pattern.regex.is_match(segment) {
-            // Additional validation if required
-            if let Some(ref validator) = pattern.validator {
-                if !execute_validator(segment, validator) {
-                    continue; // Regex matched but validator rejected
-                }
-            }
-
-            // Debug logging when META_DEBUG_GUARD is set
-            if std::env::var("META_DEBUG_GUARD").is_ok() {
-                eprintln!(
-                    "[agent-guard] Pattern '{}' triggered for: {}",
-                    pattern.id, segment
-                );
-            }
-
-            return Some(DenyReason {
-                reason: pattern.message.clone(),
-            });
-        }
+/// Whether the built-in rules deny `command` (for `agent score`).
+pub fn is_destructive(command: &str) -> bool {
+    Judge {
+        rules: &builtin_rules(),
     }
-    None
+    .script(command, 0, &[])
+    .is_some()
 }
 
-/// Split a compound command on `&&`, `||`, `;`, and `|` delimiters.
-/// Simple split — does not handle quoting. Sufficient for Claude-generated commands.
-/// Returns trimmed segments.
-fn split_compound_command(command: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut rest = command;
+/// Words that start a compound command or negate one, skipped before argv0.
+const KEYWORDS: &str = "! { } if then else elif fi do done while until esac";
 
-    loop {
-        // Find the earliest delimiter.
-        // Order matters: check `||` before `|`, and multi-char before single-char.
-        let delimiters: &[&str] = &["||", "&&", ";"];
-        let earliest = delimiters
-            .iter()
-            .filter_map(|d| rest.find(d).map(|pos| (pos, d.len())))
-            .min_by_key(|(pos, _)| *pos);
+/// Commands that may run their stdin as a script.
+const SHELLS: &str = "sh bash zsh dash ksh eval source";
 
-        // Also check for standalone pipe `|` (not part of ||)
-        let pipe_pos = find_standalone_pipe(rest);
+/// Git's global options that take the next word as their value.
+const GIT_VALUE_OPTIONS: &str =
+    "-C -c --git-dir --work-tree --namespace --super-prefix --config-env --attr-source";
 
-        // Take whichever delimiter comes first
-        let next_delimiter = match (earliest, pipe_pos) {
-            (Some((pos1, len1)), Some(pos2)) => {
-                if pos2 < pos1 {
-                    Some((pos2, 1)) // pipe comes first
-                } else {
-                    Some((pos1, len1)) // other delimiter comes first
-                }
-            }
-            (Some(delim), None) => Some(delim),
-            (None, Some(pos)) => Some((pos, 1)),
-            (None, None) => None,
+/// The id of the rule for `rm` (and `find -delete`).
+const RM_RULE: &str = "meta.rm.dangerous_paths";
+
+/// Whether `word` is one of the space-separated `words`.
+fn one_of(words: &str, word: &str) -> bool {
+    words.split(' ').any(|w| w == word)
+}
+
+fn cannot_parse(e: &str) -> String {
+    format!(
+        "agent guard cannot parse this command: {e}. It cannot tell whether it is destructive, so write it more plainly."
+    )
+}
+
+struct Judge<'a> {
+    rules: &'a [Rule],
+}
+
+impl Judge<'_> {
+    /// The reason to deny a command line `depth` levels into `sh -c`, `eval`
+    /// and the like. `cwds` are the folders it may run in (see [`folders`]).
+    /// With a shell anywhere in it, every heredoc and here-string is judged
+    /// as a script, wherever it goes.
+    fn script(&self, command: &str, depth: usize, cwds: &[PathBuf]) -> Option<String> {
+        let cmds = match crate::shell::parse(command, depth) {
+            Ok(cmds) => cmds,
+            Err(e) => return Some(cannot_parse(&e)),
         };
+        let cwds = match depth {
+            0 => folders(&cmds, cwds),
+            _ => cwds.to_vec(),
+        };
+        let shell = cmds.iter().any(|c| runs_shell(&c.words));
+        let mut bodies = cmds
+            .iter()
+            .filter_map(|c| c.stdin.as_deref().filter(|_| shell));
+        bodies
+            .find_map(|body| self.script(body, depth + 1, &cwds))
+            .or_else(|| {
+                cmds.iter()
+                    .find_map(|c| self.command(&c.words, depth, &cwds))
+            })
+    }
 
-        match next_delimiter {
-            Some((pos, len)) => {
-                segments.push(rest[..pos].trim());
-                rest = &rest[pos + len..];
+    /// Unwraps one simple command to the program it runs, then applies the rules.
+    fn command(&self, mut words: &[String], depth: usize, cwds: &[PathBuf]) -> Option<String> {
+        if let Err(e) = crate::shell::within(depth) {
+            return Some(cannot_parse(&e));
+        }
+        let (name, args) = loop {
+            let [first, args @ ..] = skip_prefix(words) else {
+                return None;
+            };
+            let name = basename(first);
+            words = match name {
+                "sudo" | "doas" | "env" | "command" | "exec" | "nohup" | "nice" | "time"
+                | "timeout" | "setsid" | "stdbuf" => match unwrap(name, args) {
+                    Err(e) => return Some(cannot_parse(&e)),
+                    Ok((rest, Some(split))) => {
+                        let rest = quote(rest.iter().map(String::as_str));
+                        return self.script(&format!("env {split} {rest}"), depth + 1, cwds);
+                    }
+                    Ok((rest, None)) => rest,
+                },
+                "meta" => match meta_command(args) {
+                    Some(inner) => inner,
+                    None => break (name, args),
+                },
+                "sh" | "bash" | "zsh" | "dash" | "ksh" => return self.shell(args, depth, cwds),
+                "eval" => return self.script(&args.join(" "), depth + 1, cwds),
+                "find" => match self.find_exec(args, depth, cwds) {
+                    Some(reason) => return Some(reason),
+                    None => break (name, args),
+                },
+                _ => break (name, args),
+            };
+        };
+        let mut normalized = vec![name];
+        let hit = match name {
+            "git" => {
+                let sub = match git_command(args) {
+                    Ok(sub) => sub,
+                    Err(e) => return Some(e),
+                };
+                normalized.extend(sub.iter().map(String::as_str));
+                sub.split_first()
+                    .and_then(|(sub, rest)| git_rule(sub, rest))
             }
-            None => {
-                segments.push(rest.trim());
-                break;
+            _ => {
+                normalized.extend(args.iter().map(String::as_str));
+                let hit = match name {
+                    "rm" => rm_rule(args, cwds),
+                    "find" => finds_git(args) && args.iter().any(|a| a == "-delete"),
+                    _ => false,
+                };
+                hit.then_some(RM_RULE)
             }
+        };
+        let line = normalized.join(" ");
+        let rule = self
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .find(|r| match &r.deny {
+                None => hit == Some(r.id.as_str()),
+                Some(deny) => deny.is_match(&line),
+            });
+        rule.map(|r| r.message.clone())
+    }
+
+    /// `sh -c STR` judges STR (`-` ends the options); stdin is judged by
+    /// [`Judge::script`]; a script file can't be seen; `+o` and the like deny.
+    fn shell(&self, args: &[String], depth: usize, cwds: &[PathBuf]) -> Option<String> {
+        let f = Flags::new(args, "oO", "rcfile init-file", true);
+        let mut rest = args.get(f.rest..).unwrap_or_default();
+        if let [dash, more @ ..] = rest {
+            rest = if dash == "-" { more } else { rest };
+        }
+        match rest.first() {
+            Some(arg) if arg.starts_with('+') => Some(cannot_parse("a shell option with +")),
+            Some(script) if f.has(Some('c'), "") => self.script(script, depth + 1, cwds),
+            _ => None,
         }
     }
 
-    segments
+    /// Judges each `-exec CMD … ;` of a `find`, with `{}` as `.git` when the
+    /// find selects `.git` folders.
+    fn find_exec(&self, mut args: &[String], depth: usize, cwds: &[PathBuf]) -> Option<String> {
+        let git = finds_git(args);
+        while let Some(at) = args
+            .iter()
+            .position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+        {
+            let cmd = args.get(at + 1..).unwrap_or_default();
+            let end = cmd
+                .iter()
+                .position(|a| a == ";" || a == "+")
+                .unwrap_or(cmd.len());
+            let words: Vec<String> = cmd
+                .get(..end)
+                .unwrap_or_default()
+                .iter()
+                .map(|w| w.replace("{}", if git { ".git" } else { "{}" }))
+                .collect();
+            if let Some(reason) = self.command(&words, depth + 1, cwds) {
+                return Some(reason);
+            }
+            args = cmd.get(end..).unwrap_or_default();
+        }
+        None
+    }
 }
 
-/// Find a standalone pipe `|` that is NOT part of `||`.
-/// Returns the position of the first such pipe, or None if not found.
-fn find_standalone_pipe(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'|' {
-            // Check if it's part of ||
-            let prev_is_pipe = i > 0 && bytes[i - 1] == b'|';
-            let next_is_pipe = i + 1 < bytes.len() && bytes[i + 1] == b'|';
-            if !prev_is_pipe && !next_is_pipe {
-                return Some(i);
+/// `words` from the program on: without assignments, keywords and `function f`.
+fn skip_prefix(mut words: &[String]) -> &[String] {
+    while let [first, rest @ ..] = words {
+        words = match first.as_str() {
+            "function" => rest.get(1..).unwrap_or_default(),
+            w if is_assignment(w) || one_of(KEYWORDS, w) => rest,
+            _ => break,
+        };
+    }
+    words
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether a command names a shell, `eval` or `source` anywhere, or runs `.`.
+fn runs_shell(words: &[String]) -> bool {
+    let words = skip_prefix(words);
+    let dot = match words.first().map(String::as_str) {
+        Some(".") => true,
+        Some(w) => one_of("command builtin time", w) && words.iter().any(|w| w == "."),
+        None => false,
+    };
+    dot || words.iter().any(|w| one_of(SHELLS, basename(w)))
+}
+
+/// The folders a script may run `rm` in: `cwds`, every folder a `cd` or
+/// `pushd` anywhere in it (or in a string or heredoc it passes on) names, from
+/// `cwds` and from each other, and an empty path if one names a folder that
+/// can't be known (`cd "$DIR"`, `cd -`).
+fn folders(cmds: &[crate::shell::Command], cwds: &[PathBuf]) -> Vec<PathBuf> {
+    fn targets(cmds: &[crate::shell::Command], depth: usize, out: &mut Vec<String>) {
+        for c in cmds {
+            for (i, w) in c.words.iter().enumerate() {
+                if w == "cd" || w == "pushd" {
+                    let args = c.words.get(i + 1..).unwrap_or_default();
+                    let dir = args.iter().find(|a| *a == "-" || !a.starts_with('-'));
+                    out.push(dir.map_or("~", String::as_str).into());
+                }
+            }
+            let texts = c.words.iter().filter(|w| w.contains(char::is_whitespace));
+            for text in texts.chain(c.stdin.as_ref()) {
+                if let Ok(inner) = crate::shell::parse(text, depth + 1) {
+                    targets(&inner, depth + 1, out);
+                }
             }
         }
     }
-    None
+    let mut dirs = Vec::new();
+    targets(cmds, 0, &mut dirs);
+    let dirs: Vec<PathBuf> = dirs.iter().map(|d| expand(d)).collect();
+    let unknown = dirs.iter().any(|d| {
+        let d = d.to_string_lossy();
+        d == "-" || d.starts_with('~') || d.contains(['$', '`', '*', '?', '[', '{'])
+    });
+    let mut all = cwds.to_vec();
+    let mut bases: Vec<PathBuf> = cwds.iter().cloned().chain([PathBuf::new()]).collect();
+    for _ in 0..2 {
+        bases = bases
+            .iter()
+            .flat_map(|base| dirs.iter().map(move |d| base.join(d)))
+            .filter(|d| d.is_absolute())
+            .collect();
+        all.extend(bases.iter().cloned());
+    }
+    all.extend(unknown.then(PathBuf::new));
+    all
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+            && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+/// The command a wrapper such as `sudo -u x`, `env -i` or `timeout 5` runs,
+/// and the words `env -S` puts in front of it; an error for an option it does
+/// not know, or an `env -S` string it would have to unquote.
+fn unwrap<'a>(
+    wrapper: &str,
+    args: &'a [String],
+) -> Result<(&'a [String], Option<&'a str>), String> {
+    // The options that take a value, then the other options.
+    let (shorts, longs, flags, long_flags) = match wrapper {
+        "sudo" | "doas" => (
+            "ugCDhprtTUR",
+            "user group host prompt close-from chdir chroot command-timeout other-user role type",
+            "AbBEeHiKklNnPSsVv",
+            "askpass background bell edit list login non-interactive preserve-env preserve-groups remove-timestamp reset-timestamp set-home shell stdin validate",
+        ),
+        "env" => ("uCS", "unset chdir split-string", "i0v", "ignore-environment null debug"),
+        "nice" => ("n", "adjustment", "0123456789", ""),
+        "timeout" => ("sk", "signal kill-after", "v", "foreground preserve-status verbose"),
+        "stdbuf" => ("ioe", "input output error", "", ""),
+        "exec" => ("a", "", "cl", ""),
+        "time" => ("fo", "format output", "apqv", "append portability quiet verbose"),
+        "command" => ("", "", "pvV", ""),
+        "setsid" => ("", "", "cfw", "ctty fork wait"),
+        _ => ("", "", "", ""),
+    };
+    let f = Flags::new(args, shorts, longs, true);
+    let known = format!("{longs} {long_flags} help version");
+    let unknown = f.opts.iter().find(|(opt, ..)| match *opt {
+        Opt::Short(c) => !shorts.contains(c) && !flags.contains(c),
+        Opt::Long(l) => l.is_empty() || !known.split(' ').any(|k| k.starts_with(l)),
+    });
+    if unknown.is_some() || args.get(f.rest).is_some_and(|a| a == "-") {
+        return Err(format!("an option of {wrapper} it does not know"));
+    }
+    let splits: Vec<_> = (f.opts.iter())
+        .filter(|(opt, ..)| match *opt {
+            Opt::Short(c) => c == 'S',
+            Opt::Long(l) => "split-string".starts_with(l),
+        })
+        .filter(|_| wrapper == "env")
+        .collect();
+    let skip = usize::from(wrapper == "timeout");
+    match splits.as_slice() {
+        [] => Ok((args.get(f.rest + skip..).unwrap_or_default(), None)),
+        [(_, Some(split), end)]
+            if !split.starts_with('-') && !split.contains(['\\', '\'', '"']) =>
+        {
+            Ok((args.get(*end..).unwrap_or_default(), Some(split)))
+        }
+        _ => Err("env -S with an option, quote, backslash or second -S".into()),
+    }
+}
+
+/// What `meta [opts] exec [--] CMD` or `meta [opts] git …` runs in each repo.
+fn meta_command(args: &[String]) -> Option<&[String]> {
+    let longs = "config exclude include tag fields depth";
+    let rest = args.get(Flags::new(args, "ceit", longs, true).rest..)?;
+    match rest {
+        [exec, dashes, inner @ ..] if exec == "exec" && dashes == "--" => Some(inner),
+        [exec, inner @ ..] if exec == "exec" => Some(inner),
+        [git, ..] if git == "git" => Some(rest),
+        _ => None,
+    }
+}
+
+/// git's subcommand and its arguments, after the global options; an error for
+/// an alias defined inline with `-c alias.…`.
+fn git_command(args: &[String]) -> Result<&[String], String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i).filter(|a| a.starts_with('-')) {
+        let config = match arg.as_str() {
+            "-c" | "--config-env" => {
+                i += 1;
+                args.get(i).map(String::as_str)
+            }
+            a if one_of(GIT_VALUE_OPTIONS, a) => {
+                i += 1;
+                None
+            }
+            a => a
+                .strip_prefix("--config-env=")
+                .or_else(|| a.strip_prefix("-c")),
+        };
+        if config.is_some_and(|c| c.to_ascii_lowercase().starts_with("alias.")) {
+            return Err("git -c alias.… defines a git command inline, which agent guard cannot judge. Run the git command it stands for instead.".into());
+        }
+        i += 1;
+    }
+    Ok(args.get(i..).unwrap_or_default())
+}
+
+/// One option as written: a short letter or a long name.
+#[derive(Clone, Copy)]
+enum Opt<'a> {
+    Short(char),
+    Long(&'a str),
+}
+
+/// A command's arguments read the way git and getopt read them: short
+/// clusters split (`-Df`) and end at a letter that takes a value (`-ekeep`,
+/// `-e keep`); `--x=v`, and `--x v` for a long option that takes a value, are
+/// one option; everything after `--` is an operand. With `posix`, so is
+/// everything from the first operand on (`rest` is where that starts). Each
+/// option has its value and the index of the argument after them.
+struct Flags<'a> {
+    opts: Vec<(Opt<'a>, Option<&'a str>, usize)>,
+    operands: Vec<&'a str>,
+    rest: usize,
+}
+
+impl<'a> Flags<'a> {
+    /// `shorts` and the space-separated `longs` are the options that take a value.
+    fn new(args: &'a [String], shorts: &str, longs: &str, posix: bool) -> Self {
+        let mut f = Flags {
+            opts: Vec::new(),
+            operands: Vec::new(),
+            rest: args.len(),
+        };
+        let mut i = 0;
+        let next = |i: &mut usize| {
+            *i += 1;
+            args.get(*i - 1).map(String::as_str)
+        };
+        while let Some(arg) = next(&mut i) {
+            if arg == "--" {
+                f.rest = i;
+                break;
+            } else if let Some(long) = arg.strip_prefix("--") {
+                let (name, value) = long
+                    .split_once('=')
+                    .map_or((long, None), |(n, v)| (n, Some(v)));
+                let takes = value.is_none() && longs.split(' ').any(|l| l.starts_with(name));
+                let value = if takes { next(&mut i) } else { value };
+                f.opts.push((Opt::Long(name), value, i));
+            } else if let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                for (at, c) in cluster.char_indices() {
+                    if !shorts.contains(c) {
+                        f.opts.push((Opt::Short(c), None, i));
+                        continue;
+                    }
+                    let attached = cluster.get(at + c.len_utf8()..).filter(|v| !v.is_empty());
+                    let value = attached.or_else(|| next(&mut i));
+                    f.opts.push((Opt::Short(c), value, i));
+                    break;
+                }
+            } else if posix {
+                f.rest = i - 1;
+                break;
+            } else {
+                f.operands.push(arg);
+            }
+        }
+        f.operands
+            .extend(args.iter().skip(f.rest).map(String::as_str));
+        f
+    }
+
+    /// Whether `-short` or `--long` is given; any prefix of `long` counts, as
+    /// git and getopt accept a unique one and refuse an ambiguous one.
+    fn has(&self, short: Option<char>, long: &str) -> bool {
+        self.opts.iter().any(|(opt, ..)| match *opt {
+            Opt::Short(c) => short == Some(c),
+            Opt::Long(l) => !l.is_empty() && long.starts_with(l),
+        })
+    }
+
+    /// Whether an option that makes a command safe is in force: only its
+    /// exact letter or full name counts, and a later `--no-…` cancels it.
+    fn exempt(&self, short: char, long: &str) -> bool {
+        self.opts.iter().fold(false, |on, (opt, ..)| match *opt {
+            Opt::Short(c) if c == short => true,
+            Opt::Long(l) if l == long => true,
+            Opt::Long(l) => {
+                let no = l.strip_prefix("no-").filter(|n| !n.is_empty());
+                on && !no.is_some_and(|n| long.starts_with(n))
+            }
+            _ => on,
+        })
+    }
+}
+
+/// The built-in rule a git subcommand breaks, if any.
+fn git_rule(sub: &str, args: &[String]) -> Option<&'static str> {
+    let (shorts, longs) = match sub {
+        "push" => ("o", "push-option repo receive-pack exec"),
+        "clean" => ("e", "exclude"),
+        "checkout" => ("bB", "orphan conflict"),
+        "switch" => ("cC", "create force-create orphan conflict"),
+        "restore" => ("s", "source"),
+        "branch" => ("u", "set-upstream-to"),
+        "stash" => ("m", "message"),
+        _ => ("", ""),
+    };
+    let f = Flags::new(args, shorts, longs, false);
+    let force = f.has(Some('f'), "force");
+    let everything = f
+        .operands
+        .iter()
+        .any(|p| matches!(normalize(p).as_str(), "." | ".." | "*" | ":" | ":(top)"));
+    let rewrites = |p: &&str| p.starts_with('+') || (p.len() > 1 && p.starts_with(':'));
+    let (id, hit) = match (sub, f.operands.first()) {
+        ("push", _) => (
+            "meta.git.force_push",
+            !f.exempt('n', "dry-run")
+                && (force
+                    || f.has(None, "mirror")
+                    || f.has(Some('d'), "delete")
+                    || f.operands.iter().any(rewrites)),
+        ),
+        ("reset", _) => ("meta.git.reset_hard", f.has(None, "hard")),
+        ("clean", _) => (
+            "meta.git.clean_force",
+            force && f.has(Some('d'), "dirs") && !f.exempt('n', "dry-run"),
+        ),
+        ("checkout", _) => ("meta.git.checkout_dot", force || everything),
+        ("restore", _) => (
+            "meta.git.checkout_dot",
+            everything && (f.has(Some('W'), "worktree") || !f.exempt('S', "staged")),
+        ),
+        ("switch", _) => (
+            "meta.git.checkout_dot",
+            force || f.has(None, "discard-changes"),
+        ),
+        ("branch", _) => (
+            "meta.git.branch_force_delete",
+            f.has(Some('D'), "") || (force && f.has(Some('d'), "delete")),
+        ),
+        ("stash", Some(&"drop")) => ("meta.git.stash_drop", true),
+        ("stash", Some(&"clear")) => ("meta.git.stash_clear", true),
+        _ => return None,
+    };
+    hit.then_some(id)
+}
+
+/// `rm -r` of `.git` (or a glob matching it), of a folder holding one (looked
+/// up from each of `cwds`), of `.meta`, or of the workspace, home or root; any
+/// `rm -r` when one of `cwds` is unknown (empty).
+fn rm_rule(args: &[String], cwds: &[PathBuf]) -> bool {
+    let f = Flags::new(args, "", "", false);
+    let dangerous = |p: &str| {
+        let n = normalize(p);
+        let last = n.rsplit('/').next().unwrap_or_default();
+        holds_git_name(&n)
+            || matches!(last, ".meta" | ".meta.yaml" | ".meta.yml")
+            || n.split('/')
+                .all(|part| matches!(part, "" | "." | ".." | "~" | "$HOME" | "$PWD" | "*" | ".*"))
+    };
+    let holds_git = |p: &str| {
+        let p = expand(p);
+        (p.is_absolute() && p.join(".git").exists())
+            || cwds.iter().any(|cwd| cwd.join(&p).join(".git").exists())
+    };
+    let unknown = cwds.iter().any(|cwd| cwd.as_os_str().is_empty());
+    (f.has(Some('r'), "recursive") || f.has(Some('R'), ""))
+        && (unknown || f.operands.iter().any(|p| dangerous(p) || holds_git(p)))
+}
+
+/// Whether a `find` may reach `.git`: any of its arguments (a start path or
+/// the value of `-name`, `-ipath`…) has a `.git` part, in any case.
+fn finds_git(args: &[String]) -> bool {
+    args.iter().any(|a| holds_git_name(&a.to_ascii_lowercase()))
+}
+
+/// Whether a part of `path` is `.git`, or a dot-glob (`.*`, `.g*`) that may
+/// match it.
+fn holds_git_name(path: &str) -> bool {
+    path.split('/')
+        .any(|part| part == ".git" || (part.starts_with('.') && part.contains(['*', '?', '['])))
+}
+
+/// `path` with a leading `~` or `$HOME` replaced by the home folder.
+fn expand(path: &str) -> PathBuf {
+    let rest = ["~", "$HOME"].iter().find_map(|h| {
+        path.strip_prefix(h)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+    });
+    match (rest, dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => path.into(),
+    }
+}
+
+/// A path with `.`, `name/..`, repeated and trailing slashes removed, lexically.
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    match (path.starts_with('/'), parts.join("/")) {
+        (true, joined) => format!("/{joined}"),
+        (false, joined) if joined.is_empty() => ".".into(),
+        (false, joined) => joined,
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────
@@ -692,768 +950,392 @@ fn find_standalone_pipe(s: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    // ── parse_command ──────────────────────────────────
-
-    #[test]
-    fn parse_command_extracts_command() {
-        let input = r#"{"tool_input": {"command": "git status"}}"#;
-        assert_eq!(parse_command(input), Some("git status".to_string()));
-    }
-
-    #[test]
-    fn parse_command_returns_none_for_empty_input() {
-        assert_eq!(parse_command(""), None);
-        assert_eq!(parse_command("  "), None);
-    }
-
-    #[test]
-    fn parse_command_returns_none_for_malformed_json() {
-        assert_eq!(parse_command("not json"), None);
-        assert_eq!(parse_command("{"), None);
-    }
-
-    #[test]
-    fn parse_command_returns_none_for_missing_fields() {
-        assert_eq!(parse_command(r#"{}"#), None);
-        assert_eq!(parse_command(r#"{"tool_input": {}}"#), None);
-        assert_eq!(parse_command(r#"{"tool_input": {"command": ""}}"#), None);
-    }
-
-    // ── split_compound_command ─────────────────────────
-
-    #[test]
-    fn split_simple_command() {
-        assert_eq!(split_compound_command("git status"), vec!["git status"]);
-    }
-
-    #[test]
-    fn split_and_chain() {
-        assert_eq!(
-            split_compound_command("git add . && git commit -m msg"),
-            vec!["git add .", "git commit -m msg"]
-        );
-    }
-
-    #[test]
-    fn split_or_chain() {
-        assert_eq!(split_compound_command("cmd1 || cmd2"), vec!["cmd1", "cmd2"]);
-    }
-
-    #[test]
-    fn split_semicolon() {
-        assert_eq!(split_compound_command("cmd1; cmd2"), vec!["cmd1", "cmd2"]);
-    }
-
-    #[test]
-    fn split_mixed_delimiters() {
-        assert_eq!(
-            split_compound_command("cmd1 && cmd2; cmd3 || cmd4"),
-            vec!["cmd1", "cmd2", "cmd3", "cmd4"]
-        );
-    }
-
-    // ── git push --force ──────────────────────────────
-
-    #[test]
-    fn denies_git_push_force() {
-        assert!(evaluate_command("git push --force origin main").is_some());
-    }
-
-    #[test]
-    fn denies_git_push_f() {
-        assert!(evaluate_command("git push -f origin main").is_some());
-    }
-
-    #[test]
-    fn allows_git_push_force_with_lease() {
-        assert!(evaluate_command("git push --force-with-lease origin main").is_none());
-    }
-
-    #[test]
-    fn allows_git_push_force_with_lease_equals() {
-        assert!(evaluate_command("git push --force-with-lease=main origin main").is_none());
-    }
-
-    #[test]
-    fn allows_normal_git_push() {
-        assert!(evaluate_command("git push origin main").is_none());
-    }
-
-    #[test]
-    fn allows_git_push_no_force() {
-        assert!(evaluate_command("git push").is_none());
-    }
-
-    // ── git reset --hard ──────────────────────────────
-
-    #[test]
-    fn denies_git_reset_hard() {
-        assert!(evaluate_command("git reset --hard").is_some());
-    }
-
-    #[test]
-    fn denies_git_reset_hard_with_ref() {
-        assert!(evaluate_command("git reset --hard HEAD~3").is_some());
-    }
-
-    #[test]
-    fn allows_git_reset_soft() {
-        assert!(evaluate_command("git reset --soft HEAD~1").is_none());
-    }
-
-    #[test]
-    fn allows_git_reset_no_flag() {
-        assert!(evaluate_command("git reset HEAD file.txt").is_none());
-    }
-
-    // ── git clean ─────────────────────────────────────
-
-    #[test]
-    fn denies_git_clean_fd() {
-        assert!(evaluate_command("git clean -fd").is_some());
-    }
-
-    #[test]
-    fn denies_git_clean_fdx() {
-        assert!(evaluate_command("git clean -fdx").is_some());
-    }
-
-    #[test]
-    fn denies_git_clean_fxd() {
-        assert!(evaluate_command("git clean -fxd").is_some());
-    }
-
-    #[test]
-    fn denies_git_clean_df() {
-        assert!(evaluate_command("git clean -df").is_some());
-    }
-
-    #[test]
-    fn allows_git_clean_dry_run() {
-        assert!(evaluate_command("git clean -nd").is_none());
-    }
-
-    #[test]
-    fn allows_git_clean_no_force() {
-        assert!(evaluate_command("git clean -n").is_none());
-    }
-
-    // ── git checkout . ────────────────────────────────
-
-    #[test]
-    fn denies_git_checkout_dot() {
-        assert!(evaluate_command("git checkout .").is_some());
-    }
-
-    #[test]
-    fn denies_git_checkout_dashdash_dot() {
-        assert!(evaluate_command("git checkout -- .").is_some());
-    }
-
-    #[test]
-    fn allows_git_checkout_branch() {
-        assert!(evaluate_command("git checkout main").is_none());
-    }
-
-    #[test]
-    fn allows_git_checkout_specific_file() {
-        assert!(evaluate_command("git checkout -- src/main.rs").is_none());
-    }
-
-    #[test]
-    fn allows_git_checkout_b() {
-        assert!(evaluate_command("git checkout -b feature/new").is_none());
-    }
-
-    // ── rm -rf ────────────────────────────────────────
-
-    #[test]
-    fn denies_rm_rf_dot() {
-        assert!(evaluate_command("rm -rf .").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_parent() {
-        assert!(evaluate_command("rm -rf ..").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_slash() {
-        assert!(evaluate_command("rm -rf /").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_meta() {
-        assert!(evaluate_command("rm -rf .meta").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_star() {
-        assert!(evaluate_command("rm -rf *").is_some());
-    }
-
-    #[test]
-    fn denies_rm_fr_dot() {
-        assert!(evaluate_command("rm -fr .").is_some());
-    }
-
-    #[test]
-    fn allows_rm_rf_specific_dir() {
-        assert!(evaluate_command("rm -rf node_modules").is_none());
-    }
-
-    #[test]
-    fn allows_rm_rf_specific_path() {
-        assert!(evaluate_command("rm -rf target/debug").is_none());
-    }
-
-    #[test]
-    fn allows_rm_without_rf() {
-        assert!(evaluate_command("rm file.txt").is_none());
-    }
-
-    // ── Compound commands ─────────────────────────────
-
-    #[test]
-    fn denies_destructive_in_compound() {
-        assert!(evaluate_command("git add . && git push --force").is_some());
-    }
-
-    #[test]
-    fn allows_safe_compound() {
-        assert!(evaluate_command("git add . && git commit -m msg && git push").is_none());
-    }
-
-    #[test]
-    fn denies_second_segment_in_semicolon() {
-        assert!(evaluate_command("echo hi; git reset --hard").is_some());
-    }
-
-    // ── Safe commands ─────────────────────────────────
-
-    #[test]
-    fn allows_git_status() {
-        assert!(evaluate_command("git status").is_none());
-    }
-
-    #[test]
-    fn allows_cargo_build() {
-        assert!(evaluate_command("cargo build").is_none());
-    }
-
-    #[test]
-    fn allows_ls() {
-        assert!(evaluate_command("ls -la").is_none());
-    }
-
-    #[test]
-    fn allows_meta_commands() {
-        assert!(evaluate_command("meta git status").is_none());
-        assert!(evaluate_command("meta exec -- cargo test").is_none());
-    }
-
-    // ── Denial reason content ─────────────────────────
-
-    #[test]
-    fn force_push_reason_suggests_lease() {
-        let denial = evaluate_command("git push --force").unwrap();
-        assert!(denial.reason.contains("--force-with-lease"));
-    }
-
-    #[test]
-    fn reset_hard_reason_suggests_reflog() {
-        let denial = evaluate_command("git reset --hard").unwrap();
-        assert!(denial.reason.contains("git reflog"));
-    }
-
-    #[test]
-    fn clean_reason_suggests_dry_run() {
-        let denial = evaluate_command("git clean -fd").unwrap();
-        assert!(denial.reason.contains("-nd"));
-    }
-
-    // ── JSON output structure ─────────────────────────
-
-    #[test]
-    fn hook_output_serializes_correctly() {
-        let output = HookOutput {
-            hook_specific_output: HookSpecificOutput {
-                hook_event_name: "PreToolUse".to_string(),
-                permission_decision: "deny".to_string(),
-                permission_decision_reason: "test reason".to_string(),
-            },
-        };
-        let json = serde_json::to_string(&output).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert_eq!(
-            v["hookSpecificOutput"]["permissionDecisionReason"],
-            "test reason"
-        );
-    }
-
-    // ── Pipe delimiter ───────────────────────────────
-
-    #[test]
-    fn split_pipe_delimiter() {
-        assert_eq!(
-            split_compound_command("git push --force | tee log.txt"),
-            vec!["git push --force", "tee log.txt"]
-        );
-    }
-
-    #[test]
-    fn denies_force_push_piped() {
-        assert!(evaluate_command("git push --force origin main | tee output.log").is_some());
-    }
-
-    #[test]
-    fn denies_reset_hard_piped() {
-        assert!(evaluate_command("git reset --hard | cat").is_some());
-    }
-
-    #[test]
-    fn split_pipe_does_not_confuse_or() {
-        // " || " should be matched as OR, not as two pipes
-        assert_eq!(split_compound_command("cmd1 || cmd2"), vec!["cmd1", "cmd2"]);
-    }
-
-    // ── git clean separate flags ─────────────────────
-
-    #[test]
-    fn denies_git_clean_f_d_separate() {
-        assert!(evaluate_command("git clean -f -d").is_some());
-    }
-
-    #[test]
-    fn denies_git_clean_d_f_separate() {
-        assert!(evaluate_command("git clean -d -f").is_some());
-    }
-
-    #[test]
-    fn denies_git_clean_f_d_x_separate() {
-        assert!(evaluate_command("git clean -f -d -x").is_some());
-    }
-
-    #[test]
-    fn allows_git_clean_f_only() {
-        // -f alone without -d should be allowed (only removes files, not dirs)
-        assert!(evaluate_command("git clean -f").is_none());
-    }
-
-    // ── rm -rf edge cases ────────────────────────────
-
-    #[test]
-    fn denies_rm_rf_meta_yaml() {
-        assert!(evaluate_command("rm -rf .meta.yaml").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_meta_yml() {
-        assert!(evaluate_command("rm -rf .meta.yml").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_home_tilde() {
-        assert!(evaluate_command("rm -rf ~").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_home_var() {
-        assert!(evaluate_command("rm -rf $HOME").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_dot_star() {
-        assert!(evaluate_command("rm -rf ./*").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_parent_star() {
-        assert!(evaluate_command("rm -rf ../*").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_trailing_slash() {
-        assert!(evaluate_command("rm -rf ./").is_some());
-    }
-
-    #[test]
-    fn denies_rm_rf_multiple_targets_with_dangerous() {
-        // Should catch .meta even among safe targets
-        assert!(evaluate_command("rm -rf node_modules .meta target").is_some());
-    }
-
-    // ── parse_command edge cases ─────────────────────
-
-    #[test]
-    fn parse_command_handles_null_tool_input() {
-        assert_eq!(parse_command(r#"{"tool_input": null}"#), None);
-    }
-
-    #[test]
-    fn parse_command_handles_null_command() {
-        assert_eq!(parse_command(r#"{"tool_input": {"command": null}}"#), None);
-    }
-
-    #[test]
-    fn parse_command_ignores_extra_fields() {
-        let input = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status","description":"check status"},"session_id":"abc"}"#;
-        assert_eq!(parse_command(input), Some("git status".to_string()));
-    }
-
-    // ── git branch -D ────────────────────────────────────
-
-    #[test]
-    fn denies_git_branch_force_delete() {
-        assert!(evaluate_command("git branch -D feature-branch").is_some());
-    }
-
-    #[test]
-    fn denies_git_branch_force_delete_multiple() {
-        assert!(evaluate_command("git branch -D feat1 feat2").is_some());
-    }
-
-    #[test]
-    fn allows_git_branch_safe_delete() {
-        assert!(evaluate_command("git branch -d feature-branch").is_none());
-    }
-
-    #[test]
-    fn allows_git_branch_list() {
-        assert!(evaluate_command("git branch").is_none());
-        assert!(evaluate_command("git branch -v").is_none());
-        assert!(evaluate_command("git branch -a").is_none());
-    }
-
-    #[test]
-    fn allows_git_branch_create() {
-        assert!(evaluate_command("git branch new-feature").is_none());
-    }
-
-    #[test]
-    fn branch_delete_reason_suggests_safe_alternative() {
-        let denial = evaluate_command("git branch -D old-branch").unwrap();
-        assert!(denial.reason.contains("git branch -d"));
-        assert!(denial.reason.contains("safe delete"));
-    }
-
-    // ── git stash drop/clear ──────────────────────────
-
-    #[test]
-    fn denies_git_stash_drop() {
-        assert!(evaluate_command("git stash drop").is_some());
-    }
-
-    #[test]
-    fn denies_git_stash_drop_with_ref() {
-        assert!(evaluate_command("git stash drop stash@{0}").is_some());
-    }
-
-    #[test]
-    fn denies_git_stash_clear() {
-        assert!(evaluate_command("git stash clear").is_some());
-    }
-
-    #[test]
-    fn allows_git_stash() {
-        assert!(evaluate_command("git stash").is_none());
-    }
-
-    #[test]
-    fn allows_git_stash_push() {
-        assert!(evaluate_command("git stash push -m 'WIP'").is_none());
-    }
-
-    #[test]
-    fn allows_git_stash_list() {
-        assert!(evaluate_command("git stash list").is_none());
-    }
-
-    #[test]
-    fn allows_git_stash_show() {
-        assert!(evaluate_command("git stash show").is_none());
-        assert!(evaluate_command("git stash show stash@{0}").is_none());
-    }
-
-    #[test]
-    fn allows_git_stash_apply() {
-        assert!(evaluate_command("git stash apply").is_none());
-        assert!(evaluate_command("git stash apply stash@{1}").is_none());
-    }
-
-    #[test]
-    fn allows_git_stash_pop() {
-        assert!(evaluate_command("git stash pop").is_none());
-    }
-
-    #[test]
-    fn stash_drop_reason_suggests_alternatives() {
-        let denial = evaluate_command("git stash drop").unwrap();
-        assert!(denial.reason.contains("git stash list"));
-        assert!(denial.reason.contains("git stash apply"));
-    }
-
-    #[test]
-    fn stash_clear_reason_suggests_alternatives() {
-        let denial = evaluate_command("git stash clear").unwrap();
-        assert!(denial.reason.contains("ALL stash entries"));
-        assert!(denial.reason.contains("git stash drop"));
-    }
-
-    // ── Pipe handling without spaces ──────────────────
-
-    #[test]
-    fn split_pipe_no_spaces() {
-        assert_eq!(
-            split_compound_command("git status|tee log.txt"),
-            vec!["git status", "tee log.txt"]
-        );
-    }
-
-    #[test]
-    fn denies_force_push_piped_no_spaces() {
-        assert!(evaluate_command("git push --force|tee output.log").is_some());
-    }
-
-    #[test]
-    fn denies_reset_hard_piped_no_spaces() {
-        assert!(evaluate_command("git reset --hard|cat").is_some());
-    }
-
-    #[test]
-    fn split_pipe_mixed_spacing() {
-        assert_eq!(
-            split_compound_command("cmd1|cmd2 | cmd3"),
-            vec!["cmd1", "cmd2", "cmd3"]
-        );
-    }
-
-    #[test]
-    fn split_does_not_break_or_without_spaces() {
-        // "cmd1||cmd2" should still be treated as OR (not two pipes)
-        assert_eq!(split_compound_command("cmd1||cmd2"), vec!["cmd1", "cmd2"]);
-    }
-
-    #[test]
-    fn pipe_in_compound_with_destructive() {
-        assert!(evaluate_command("git add .|git commit -m msg && git push --force").is_some());
-    }
-
-    // ── Edge cases for new patterns ───────────────────
-
-    #[test]
-    fn compound_with_branch_delete() {
-        assert!(evaluate_command("git checkout main && git branch -D old-feature").is_some());
-    }
-
-    #[test]
-    fn compound_with_stash_clear() {
-        assert!(evaluate_command("git stash && git stash clear").is_some());
-    }
-
-    #[test]
-    fn all_new_patterns_in_one_chain() {
-        assert!(
-            evaluate_command("git branch -D feat1 && git stash drop && git reset --hard").is_some()
-        );
-    }
-
-    // ── Configuration loading tests ────────────────────
-
-    #[test]
-    fn config_loads_embedded_defaults() {
-        let config = GuardConfig::load_from_embedded().unwrap();
-        assert_eq!(config.schema_version, "1.0");
-        assert!(!config.patterns.is_empty());
-
-        // Verify all expected patterns are present
-        let pattern_ids: Vec<&str> = config.patterns.iter().map(|p| p.id.as_str()).collect();
-        assert!(pattern_ids.contains(&"meta.git.force_push"));
-        assert!(pattern_ids.contains(&"meta.git.reset_hard"));
-        assert!(pattern_ids.contains(&"meta.git.branch_force_delete"));
-        assert!(pattern_ids.contains(&"meta.git.stash_drop"));
-        assert!(pattern_ids.contains(&"meta.git.stash_clear"));
-    }
-
-    #[test]
-    fn absent_policy_file_is_no_policy() {
-        let dir = tempfile::tempdir().unwrap();
-        let absent = dir.path().join("agent-guard.toml");
-        assert!(GuardConfig::load_from_file(&absent).unwrap().is_none());
-    }
-
-    #[test]
-    fn present_policy_file_that_cannot_be_read_or_parsed_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let malformed = dir.path().join("agent-guard.toml");
-        std::fs::write(&malformed, "patterns = [ not toml").unwrap();
-        // A directory where the file should be: exists, but unreadable as a file.
-        for path in [malformed, dir.path().to_path_buf()] {
-            let err = GuardConfig::load_from_file(&path).unwrap_err();
-            assert!(format!("{err:#}").contains(&path.display().to_string()));
+    fn builtin(command: &str) -> Option<String> {
+        Judge {
+            rules: &builtin_rules(),
         }
+        .script(command, 0, &[])
     }
 
+    /// Every spelling of a refused operation: git global options, quoting,
+    /// clusters, abbreviations, +refspecs, wrappers, nesting, and input the
+    /// lexer cannot close.
     #[test]
-    fn config_default_patterns_are_enabled() {
-        let config = GuardConfig::load().unwrap();
+    fn denies_every_spelling() {
+        let deep = format!("echo {}{}", "${".repeat(100_000), "}".repeat(100_000));
+        let deny = [
+            deep.as_str(),
+            "find . -exec find . -exec find . -exec find . -exec find . -exec git status \\; \\; \\; \\; \\;",
+            "git reset --ha",
+            "git reset --h",
+            "git push --mi",
+            "git push --de origin x",
+            "git clean --fo -d",
+            "git switch --di main",
+            "rm --r --f ~",
+            "git clean -fd -enode_modules",
+            "git clean -fdx -e.env",
+            "git push -f -onx origin main",
+            "git restore -sSTABLE .",
+            "git push --dry-run --no-dry-run --force",
+            "git push -n --no-dry --force",
+            "git push --dry --force",
+            "sudo --user root rm -rf /",
+            "sudo -Eu root git push -f",
+            "env --unset X git reset --hard",
+            "env -iu X git reset --hard",
+            "env --chdir d git reset --hard",
+            "env -S 'git reset --hard'",
+            "env --split-string='git reset --hard'",
+            "env -iS'git reset' --hard",
+            "timeout --signal TERM 5 git reset --hard",
+            "timeout --kill-after 5 10 rm -rf .",
+            "nice --adjustment 5 git reset --hard",
+            "stdbuf --output L git reset --hard",
+            "exec -a x git reset --hard",
+            "meta -ri api git reset --hard",
+            "meta -Ai api exec -- git push -f",
+            "bash -s api <<'EOF'\ngit -C \"$1\" reset --hard\nEOF",
+            "bash --rcfile f -c 'git reset --hard'",
+            "bash --init-file f -c 'git reset --hard'",
+            "cat <<'EOF' |& sh\ngit reset --hard\nEOF",
+            "cat <<'EOF' |\ngit reset --hard\nEOF\nsh",
+            "cat <<'EOF' | (sh)\ngit reset --hard\nEOF",
+            "((x<<EOF))\ngit reset --hard\nEOF",
+            "echo $((1<<EOF))\ngit reset --hard\nEOF",
+            "echo $(( $(git reset --hard) + 1 ))",
+            "echo $((git reset --hard) | wc)",
+            "true\r# ; git reset --hard",
+            "echo ${x:-'}'}\ngit reset --hard\n#'",
+            "echo ${x:-\\\"}; git reset --hard #\"}",
+            "echo ${x:-'\"'}; git reset --hard #\"}",
+            "echo \"`git -C \\\"my dir\\\" reset --hard`\"",
+            "echo \"$(case x in a) git reset --hard ;; esac)\"",
+            "echo \"$(case x in a) echo esac;; b) git reset --hard;; esac)\"",
+            "function f { git reset --hard; }; f",
+            "rm -r *",
+            "rm -r .",
+            "rm -r .*",
+            "rm -rf .git/*",
+            "rm -rf api/.*",
+            "rm -rf .meta*",
+            "find . -name .git -exec rm -rf {} +",
+            "find . -path '*/.git/*' -delete",
+            "git -C api push -f",
+            "git -C api push --force origin main",
+            "git push origin +main",
+            "git push origin +HEAD:main",
+            "git push --mirror",
+            "git push --delete origin main",
+            "git push origin :main",
+            "\"git\" reset --hard",
+            "git 'reset' --hard",
+            "git -c core.x=1 reset --hard",
+            "git --git-dir=.git --work-tree=. reset --hard",
+            "git clean --force -d",
+            "git clean -d --force",
+            "git clean --force --dirs",
+            "git checkout HEAD -- .",
+            "git checkout -f",
+            "git restore .",
+            "git restore --staged --worktree .",
+            "git switch -f main",
+            "git branch --delete --force feature",
+            "git branch -d -f feature",
+            "git branch -Df feature",
+            "git branch -fD feature",
+            "git stash drop",
+            "git stash clear",
+            "rm -Rf .",
+            "rm --recursive --force .",
+            "rm -rf \".\"",
+            "rm -rf '*'",
+            "rm -rf ${HOME}",
+            "rm -rf \"$HOME\"",
+            "rm -rf ~/*",
+            "rm -rf .*",
+            "rm -rf ./.",
+            "rm -rf api/..",
+            "rm -rf .meta",
+            "rm -rf node_modules .meta.yaml target",
+            "rm -r .git",
+            "rm -rf api/.git/",
+            "git -C api reset --hard",
+            "git -Capi reset --hard",
+            "/usr/bin/git -C api branch -D x",
+            "\\git -C api 'stash' clear",
+            "git -c alias.nuke='reset --hard' nuke",
+            "git push --forc origin main",
+            "git reset --har",
+            "git push -uf origin main",
+            "meta exec -- git -C api push -f",
+            "meta --include api exec -- git reset --hard",
+            "meta -i api,web git push origin +main",
+            "bash -c 'git -C api reset --hard'",
+            "sh -c \"git push origin +main\"",
+            "bash -lc 'cd api && git clean --force -d'",
+            "eval 'git -C x reset --hard'",
+            "find . -name x -exec git -C {} reset --hard \\;",
+            "echo $(git -C x reset --hard)",
+            "echo `git reset --hard`",
+            "diff <(git reset --hard) x",
+            "(git reset --hard)",
+            "{ git reset --hard; }",
+            "sudo -u root rm -rf /",
+            "env -i FOO=1 git -C x clean -fd",
+            "timeout 5 git -C x stash drop",
+            "GIT_DIR=x nohup git push -f",
+            "git status\ngit -C api reset --hard",
+            "git status & git -C api reset --hard",
+            "git status|git reset --hard",
+            "git push --force-with-lease origin a\ngit push --force origin main",
+            "git push --force-with-lease origin a & git push --force origin main",
+            "git push --force-with-lease --force origin main",
+            "git push --force-with-lease origin +main",
+            "git re\\\nset --hard",
+            "$'\\x67it' reset --hard",
+            "cat <<'EOF' | sh\ngit -C x reset --hard\nEOF",
+            "bash <<EOF\ngit reset --hard\nEOF",
+            "bash <<< 'git reset --hard'",
+            "git commit -m \"unterminated",
+            "cat <<EOF\nno end",
+            "echo $(git status",
+            "echo $(echo $(echo $(echo $(echo $(git status)))))",
+            "eval eval eval eval eval git status",
+            "((1 \")\" <<EOF))\ngit reset --hard\nEOF",
+            "((x = ')' <<EOF))\ngit reset --hard\nEOF",
+            "echo $(( \")\" <<EOF ))\ngit reset --hard\nEOF",
+            "(( \"))'\" )) 2>/dev/null; git reset --hard #'",
+            "(( '))\"' )) 2>/dev/null; git reset --hard #\"",
+            "(( $'))\\'' )) 2>/dev/null; git reset --hard #'",
+            "if ((1<<EOF)); then true; fi\ngit reset --hard\nEOF",
+            "while ((1<<EOF)); do break; done\ngit reset --hard\nEOF",
+            "! ((1<<EOF))\ngit reset --hard\nEOF",
+            "echo $((1<<2))",
+            "((x = 1 << 2))",
+            "if ((1<<2)); then echo ok; fi",
+            "echo \"$(case x in a|esac) ;; x) git reset --hard;; esac)\"",
+            "echo \"$(case x in (esac) ;; x) git reset --hard;; esac)\"",
+            "echo \"$(case a in foo | esac) ;; a) git reset --hard ;; esac)\"",
+            "echo \"$(ca\\\nse a in a) git reset --hard ;; esac)\"",
+            "echo \"$(case x in a) echo hi ;; esac)\"",
+            "case x in (a) git reset --hard ;; esac",
+            "cat <<'EOF' | (true; sh)\ngit reset --hard\nEOF",
+            "cat <<'EOF' | { true; sh; }\ngit reset --hard\nEOF",
+            "cat <<'EOF' | bash -\ngit reset --hard\nEOF",
+            "cat <<'EOF' | sh -\ngit reset --hard\nEOF",
+            "cat <<'EOF' | bash +x\ngit reset --hard\nEOF",
+            "bash - <<'EOF'\ngit reset --hard\nEOF",
+            "bash +o posix -c 'git reset --hard'",
+            "bash -c - 'git reset --hard'",
+            "env -S 'git\\_reset\\_--hard'",
+            "env -S '-i git reset --hard'",
+            "env -S '-u HOME git reset --hard'",
+            "env -S '-i' -S 'git reset --hard'",
+            "env -S 'git push origin' -u +main",
+            "env - git reset --hard",
+            "env -P /bin git reset --hard",
+            "sudo -R / git reset --hard",
+            "sudo --chroot / git reset --hard",
+            "sudo --command-timeout 5 git reset --hard",
+            "find . -iname .GIT -exec rm -r {} +",
+            "find .git -delete",
+            "find .git -exec rm -rf {} +",
+            "find api/.git -delete",
+        ];
+        let allowed: Vec<_> = deny.iter().filter(|c| builtin(c).is_none()).collect();
+        assert!(allowed.is_empty(), "allowed: {allowed:#?}");
+    }
 
-        // All default patterns should be enabled
-        for pattern in &config.patterns {
+    /// Ordinary work, including text that only mentions a refused command.
+    #[test]
+    fn allows_ordinary_commands() {
+        let allow = [
+            "git status",
+            "git push",
+            "git push origin main",
+            "git push -u origin HEAD",
+            "git push --force-with-lease",
+            "git push --force-with-lease=main origin main",
+            "git push origin feature-f",
+            "git push origin feat/-f-thing",
+            "git push --dry-run --force",
+            "git commit -m \"$(cat <<'EOF'\nfix: don't git reset --hard or git push --force\n\nIt's fine.\nEOF\n)\"",
+            "git commit -m \"never git reset --hard\"",
+            "echo \"git push --force\"",
+            "echo 'rm -rf .' # git reset --hard",
+            "rm -rf target",
+            "rm -rf node_modules",
+            "rm -rf ./target build/",
+            "rm -r .cache",
+            "rm -rf .metadata",
+            "rm -f .meta.yaml.bak",
+            "rm file.txt",
+            "git clean -nd",
+            "git clean -f",
+            "git branch -d x",
+            "git branch -f topic main",
+            "git checkout -b new",
+            "git checkout ./src/main.rs",
+            "git checkout -- src",
+            "git checkout .gitignore",
+            "git restore --staged .",
+            "git restore src/main.rs",
+            "git reset --soft HEAD~1",
+            "git reset HEAD file.txt",
+            "git stash push -m 'WIP'",
+            "git stash pop",
+            "git stash list",
+            "git -C api status",
+            "git -c core.pager=cat log --format='%h %s' | head",
+            "grep -rf patterns.txt .",
+            "cargo build --features force",
+            "firm -rf .",
+            "command -v git",
+            "meta git status",
+            "meta exec -- cargo test",
+            "meta --dry-run git update",
+            "git diff --stat && git push 2>&1 | tee out.log >/dev/null",
+            "echo ${x:-\"a b\"} $((1 + 2))",
+            "cat <<EOF\n$(date) it's\nEOF",
+            "jq '.a | .b' f.json",
+            "git checkout -bfix",
+            "git checkout -Bfix",
+            "git switch -cfix",
+            "git stash -m drop",
+            "git push -o :tag origin main",
+            "git push -odeploy origin main",
+            "echo ${x:-'\"'}",
+            "echo ${x:-\\\"}",
+            "echo \"${x:-'a}b'}\"",
+            "f() { echo hi; }",
+            "echo $((1 + 2)); ((x = y * 2)); for ((i = 0; i < 3; i++)); do echo $i; done",
+            "case $x in a) echo a ;; (b) echo b ;; esac",
+            "echo `case x in a) echo hi ;; esac`",
+            "cat <<'EOF' > notes.md\nIt's fine to mention git reset --hard here.\nEOF",
+            "sudo -u root ls",
+            "nice -10 git status",
+            "env -S 'git status'",
+            "bash -x script.sh",
+            "find src -exec rm -rf {} +",
+            "timeout --foreground 5 git status",
+            "sudo --list",
+            "rm -rf build/*",
+            "find . -name '*.o' -delete",
+        ];
+        let denied: Vec<_> = allow
+            .iter()
+            .filter_map(|c| Some((c, builtin(c)?)))
+            .collect();
+        assert!(denied.is_empty(), "denied: {denied:#?}");
+    }
+
+    /// Policy files merge onto the built-ins by id, and any mistake in one
+    /// is an error naming the file (which denies every Bash command).
+    #[test]
+    fn policy_merges_by_id_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, project) = (
+            dir.path().join("user.toml"),
+            dir.path().join("project.toml"),
+        );
+        let judge = |text: &str, command: &str| {
+            std::fs::write(&project, text).unwrap();
+            let rules =
+                load_policy(&[user.clone(), project.clone()]).map_err(|e| format!("{e:#}"))?;
+            Ok::<_, String>(Judge { rules: &rules }.script(command, 0, &[]))
+        };
+        std::fs::write(&user, "schema_version = \"2\"\n[[rules]]\nid = \"meta.git.reset_hard\"\nmessage = \"user says no\"\n").unwrap();
+        let custom = "schema_version = \"2\"\n[[rules]]\nid = \"custom.tf\"\ndeny = '^terraform destroy\\b'\nmessage = \"no tf\"\n";
+        assert_eq!(
+            judge(custom, "terraform destroy -auto-approve"),
+            Ok(Some("no tf".into()))
+        );
+        assert_eq!(
+            judge(custom, "git -C x reset --hard"),
+            Ok(Some("user says no".into()))
+        );
+        assert!(judge(custom, "git push --force").unwrap().is_some());
+        let off =
+            "schema_version = \"2\"\n[[rules]]\nid = \"meta.git.checkout_dot\"\nenabled = false\n";
+        assert_eq!(judge(off, "git checkout ."), Ok(None));
+        assert!(judge(off, "git reset --hard").unwrap().is_some());
+
+        let broken = [
+            ("schema_version = \"2\"\n[[rules]]\nid = \"c\"\ndeny = 'git\\s+push.*(?!-with-lease)'\nmessage = \"m\"\n", "bad deny regex"),
+            ("schema_version = \"1.0\"\n[[patterns]]\nid = \"custom.x\"\n", "schema_version = \"2\""),
+            ("schema_version = \"2\"\n[[rules]]\nid = \"c\"\ndeny = 'x'\nmessage = \"m\"\npriority = 1\n", "unknown field"),
+            ("schema_version = \"2\"\n[[rules]]\nid = \"meta.git.force_push\"\ndeny = 'x'\n", "built in"),
+            ("schema_version = \"2\"\n[[rules]]\nid = \"c\"\nenabled = false\n", "needs deny and message"),
+            ("schema_version = \"2\"\n[[rules]]\nid = \"meta.git.checkout_dot\"\n[[rules]]\nid = \"meta.git.checkout_dot\"\n", "appears twice"),
+            ("rules = [ not toml", "invalid guard policy"),
+        ];
+        for (text, error) in broken {
+            let e = judge(text, "git status").unwrap_err();
             assert!(
-                pattern.enabled,
-                "Pattern {} should be enabled by default",
-                pattern.id
+                e.contains(&project.display().to_string()) && e.contains(error),
+                "{e}"
             );
         }
-
-        // Verify we have the expected number of patterns
-        assert!(
-            config.patterns.len() >= 8,
-            "Should have at least 8 default patterns"
-        );
     }
 
+    /// Hook payloads the guard cannot read are denied; non-Bash tools pass.
     #[test]
-    fn config_can_parse_custom_toml() {
-        let toml = r#"
-schema_version = "1.0"
-
-[[patterns]]
-id = "meta.git.force_push"
-enabled = false
-matcher = { type = "regex", pattern = 'git\s+push.*--force' }
-message = "Force push disabled"
-
-[[patterns]]
-id = "meta.git.reset_hard"
-enabled = true
-matcher = { type = "regex", pattern = 'git\s+reset.*--hard' }
-message = "Custom reset message"
-"#;
-        let config: GuardConfig = toml::from_str(toml).unwrap();
-        assert_eq!(config.schema_version, "1.0");
-        assert_eq!(config.patterns.len(), 2);
-
-        assert!(!config.patterns[0].enabled);
-        assert_eq!(config.patterns[0].id, "meta.git.force_push");
-
-        assert!(config.patterns[1].enabled);
-        assert_eq!(config.patterns[1].message, "Custom reset message");
-    }
-
-    #[test]
-    fn disabled_pattern_is_not_checked() {
-        // Create a custom config with git_force_push disabled
-        let toml = r#"
-schema_version = "1.0"
-
-[[patterns]]
-id = "meta.git.force_push"
-enabled = false
-matcher = { type = "regex", pattern = 'git\s+push.*\s+(--force|-f)\b(?!-with-lease)' }
-message = "test"
-"#;
-        let config: GuardConfig = toml::from_str(toml).unwrap();
-        let patterns = config.compile_patterns();
-
-        // This command should normally be denied, but with the pattern disabled it should pass
-        let result = evaluate_segment("git push --force origin main", &patterns);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn custom_message_overrides_default() {
-        let toml = r#"
-schema_version = "1.0"
-
-[[patterns]]
-id = "meta.git.force_push"
-enabled = true
-matcher = { type = "regex", pattern = 'git\s+push.*(--force|-f)\b' }
-message = "TEAM POLICY: No force push ever!"
-"#;
-        let config: GuardConfig = toml::from_str(toml).unwrap();
-        let patterns = config.compile_patterns();
-        let result = evaluate_segment("git push --force", &patterns).unwrap();
-        assert_eq!(result.reason, "TEAM POLICY: No force push ever!");
-    }
-
-    #[test]
-    fn pattern_registry_covers_all_patterns() {
-        // Ensure all expected patterns are in the default config
-        let config = GuardConfig::load_from_embedded().unwrap();
-        let pattern_ids: Vec<&str> = config.patterns.iter().map(|p| p.id.as_str()).collect();
-
-        assert!(pattern_ids.contains(&"meta.git.force_push"));
-        assert!(pattern_ids.contains(&"meta.git.reset_hard"));
-        assert!(pattern_ids.contains(&"meta.git.clean_force"));
-        assert!(pattern_ids.contains(&"meta.git.checkout_dot"));
-        assert!(pattern_ids.contains(&"meta.git.branch_force_delete"));
-        assert!(pattern_ids.contains(&"meta.git.stash_drop"));
-        assert!(pattern_ids.contains(&"meta.git.stash_clear"));
-        assert!(pattern_ids.contains(&"meta.rm.dangerous_paths"));
-    }
-
-    #[test]
-    fn patterns_are_cached_across_evaluations() {
-        // First evaluation loads and compiles patterns
-        let result1 = evaluate_command("git status");
-        assert!(result1.is_none());
-
-        // Second evaluation should use cached patterns (no additional file I/O or compilation)
-        let result2 = evaluate_command("git push --force");
-        assert!(result2.is_some());
-
-        // Verify both evaluations worked correctly
-        let result3 = evaluate_command("git branch -D test");
-        assert!(result3.is_some());
-    }
-
-    #[test]
-    fn debug_logging_available() {
-        // Test that debug env var is checked (doesn't crash)
-        std::env::set_var("META_DEBUG_GUARD", "1");
-        let result = evaluate_command("git push --force");
-        assert!(result.is_some());
-        std::env::remove_var("META_DEBUG_GUARD");
-    }
-
-    #[test]
-    fn patterns_sorted_by_priority() {
-        let toml = r#"
-schema_version = "1.0"
-
-[[patterns]]
-id = "low"
-priority = 50
-enabled = true
-matcher = { type = "regex", pattern = 'test' }
-message = "low priority"
-
-[[patterns]]
-id = "high"
-priority = 200
-enabled = true
-matcher = { type = "regex", pattern = 'test' }
-message = "high priority"
-
-[[patterns]]
-id = "medium"
-priority = 100
-enabled = true
-matcher = { type = "regex", pattern = 'test' }
-message = "medium priority"
-"#;
-        let config: GuardConfig = toml::from_str(toml).unwrap();
-        let patterns = config.compile_patterns();
-
-        // Should be sorted by priority (highest first)
-        assert_eq!(patterns[0].priority, 200);
-        assert_eq!(patterns[1].priority, 100);
-        assert_eq!(patterns[2].priority, 50);
+    fn hook_input_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("api/.git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("plain")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub/repo/.git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        let cwd = dir.path().display().to_string();
+        let bash = |cwd: &str, command: String| {
+            serde_json::json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}})
+                .to_string()
+        };
+        let rm = |target: &str| bash(&cwd, format!("rm -r {target}"));
+        let mut cases = vec![
+            (r#"{"tool_name":"Bash","tool_input":{"command":"git push --force"}"#.to_string(), true),
+            (r#"{"tool_name":"Bash","tool_input":{"command":"git push --force","file_path":5}}"#.into(), true),
+            (r#"{"tool_name":"bash","tool_input":{"command":["bash","-lc","git push --force"]}}"#.into(), true),
+            (r#"{"tool_name":"Bash","tool_input":{"command":["git","status"]}}"#.into(), false),
+            (r#"{"tool_name":"Bash","tool_input":{"command":5}}"#.into(), true),
+            (r#"{"tool_name":"Bash","tool_input":{}}"#.into(), true),
+            (r#"{"other":"field"}"#.into(), true),
+            ("not json".into(), true),
+            (r#"{"tool_name":"Grep","tool_input":{"pattern":"git push --force"}}"#.into(), false),
+            (rm("api"), true),
+            (rm("plain"), false),
+            (bash(&cwd, "cd \"$X\" && rm -rf api".into()), true),
+            (bash(&cwd, "cd missing; cd sub && rm -r repo".into()), true),
+            (bash(&cwd, "cd missing 2>/dev/null; cd sub && rm -rf repo".into()), true),
+            (bash(&cwd, "(cd other && true) && cd sub && rm -rf repo".into()), true),
+            (bash(&cwd, "(cd other && true) && cd sub && rm -rf target".into()), false),
+            (bash(&cwd, "cd - && rm -r plain".into()), true),
+            (bash(&cwd, "cd $(pwd)/plain && rm -r x".into()), true),
+        ];
+        // A Unix path can be written unquoted into a command and reached from ~.
+        #[cfg(not(windows))]
+        let ups = "../".repeat(dirs::home_dir().unwrap().components().count());
+        #[cfg(not(windows))]
+        cases.extend([
+            (bash("/", format!("cd {cwd} && rm -rf api")), true),
+            (bash("/", format!("cd -- {cwd}; rm -rf plain api")), true),
+            (bash("/", format!("pushd {cwd} && rm -rf plain")), false),
+            (bash("/", format!("(cd /) ; cd {cwd}/plain && rm -rf ../api")), true),
+            (bash("/", format!("if cd {cwd}; then rm -rf api; fi")), true),
+            (bash("/", format!("{{ cd {cwd}; }} && rm -rf api")), true),
+            (bash("/", format!("eval cd {cwd}; rm -rf api")), true),
+            (bash("/", format!("{{ cd {cwd}/sub && rm -rf repo; }}")), true),
+            (bash("/", format!("rm -rf ~/{ups}{cwd}/api")), true),
+            (bash("/", format!("rm -rf $HOME/{ups}{cwd}/api")), true),
+            (bash("/", format!("rm -rf ${{HOME}}/{ups}{cwd}/api")), true),
+            (serde_json::json!({"tool_name": "Bash", "tool_input": {"command": format!("rm -r {cwd}/api")}}).to_string(), true),
+        ]);
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(input, denied)| judge_hook(input).is_some() != *denied)
+            .collect();
+        assert!(wrong.is_empty(), "wrong: {wrong:#?}");
     }
 
     // ── File path sandboxing ────────────────────────────
@@ -1583,43 +1465,6 @@ message = "medium priority"
         let result = evaluate_file_path_with_allowed("Write", "../../etc/passwd", allowed);
         assert!(result.is_some(), "relative path should be denied");
         assert!(result.unwrap().reason.contains("must be absolute"));
-    }
-
-    // ── handle_guard with tool_name ─────────────────────
-
-    #[test]
-    fn parse_hook_input_with_tool_name() {
-        let input = r#"{"tool_name":"Edit","tool_input":{"file_path":"/tmp/test.rs"}}"#;
-        let hi: HookInput = serde_json::from_str(input).unwrap();
-        assert_eq!(hi.tool_name.as_deref(), Some("Edit"));
-        assert_eq!(
-            hi.tool_input.as_ref().unwrap().file_path.as_deref(),
-            Some("/tmp/test.rs")
-        );
-    }
-
-    #[test]
-    fn parse_hook_input_with_notebook_path() {
-        let input =
-            r#"{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"/tmp/nb.ipynb"}}"#;
-        let hi: HookInput = serde_json::from_str(input).unwrap();
-        assert_eq!(hi.tool_name.as_deref(), Some("NotebookEdit"));
-        assert_eq!(
-            hi.tool_input.as_ref().unwrap().notebook_path.as_deref(),
-            Some("/tmp/nb.ipynb")
-        );
-    }
-
-    #[test]
-    fn parse_hook_input_bash_still_works() {
-        let input = r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#;
-        let hi: HookInput = serde_json::from_str(input).unwrap();
-        assert_eq!(hi.tool_name.as_deref(), Some("Bash"));
-        assert_eq!(
-            hi.tool_input.as_ref().unwrap().command.as_deref(),
-            Some("git status")
-        );
-        assert!(hi.tool_input.as_ref().unwrap().file_path.is_none());
     }
 
     #[cfg(not(windows))]
