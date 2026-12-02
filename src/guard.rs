@@ -406,6 +406,9 @@ pub fn is_destructive(command: &str) -> bool {
 /// Words that start a compound command or negate one, skipped before argv0.
 const KEYWORDS: &str = "! { } if then else elif fi do done while until esac";
 
+/// Commands that may run their stdin as a script.
+const SHELLS: &str = "sh bash zsh dash ksh eval source";
+
 /// Git's global options that take the next word as their value.
 const GIT_VALUE_OPTIONS: &str =
     "-C -c --git-dir --work-tree --namespace --super-prefix --config-env --attr-source";
@@ -420,7 +423,7 @@ fn one_of(words: &str, word: &str) -> bool {
 
 fn cannot_parse(e: &str) -> String {
     format!(
-        "agent guard cannot parse this command ({e}), so it cannot tell whether it is destructive. Write it without unclosed quotes or deep nesting."
+        "agent guard cannot parse this command: {e}. It cannot tell whether it is destructive, so write it more plainly."
     )
 }
 
@@ -430,69 +433,55 @@ struct Judge<'a> {
 
 impl Judge<'_> {
     /// The reason to deny a command line `depth` levels into `sh -c`, `eval`
-    /// and the like. `cwds` are the folders it may run in: the hook's, then
-    /// each literal `cd DIR` or `pushd DIR` in it.
+    /// and the like. `cwds` are the folders it may run in (see [`folders`]).
+    /// With a shell anywhere in it, every heredoc and here-string is judged
+    /// as a script, wherever it goes.
     fn script(&self, command: &str, depth: usize, cwds: &[PathBuf]) -> Option<String> {
         let cmds = match crate::shell::parse(command, depth) {
             Ok(cmds) => cmds,
             Err(e) => return Some(cannot_parse(&e)),
         };
-        let mut cwds = cwds.to_vec();
-        cmds.iter().find_map(|c| {
-            if let [cd, args @ ..] = c.words.as_slice() {
-                if cd == "cd" || cd == "pushd" {
-                    let dir = expand(
-                        args.iter()
-                            .find(|a| !a.starts_with('-'))
-                            .map_or("~", String::as_str),
-                    );
-                    let base = cwds.last().cloned();
-                    if let Some(base) = base.or_else(|| dir.is_absolute().then(PathBuf::new)) {
-                        cwds.push(base.join(dir));
-                    }
-                }
-            }
-            self.command(&c.words, c.stdin.as_deref(), depth, &cwds)
-        })
+        let cwds = match depth {
+            0 => folders(&cmds, cwds),
+            _ => cwds.to_vec(),
+        };
+        let shell = cmds.iter().any(|c| runs_shell(&c.words));
+        let mut bodies = cmds
+            .iter()
+            .filter_map(|c| c.stdin.as_deref().filter(|_| shell));
+        bodies
+            .find_map(|body| self.script(body, depth + 1, &cwds))
+            .or_else(|| {
+                cmds.iter()
+                    .find_map(|c| self.command(&c.words, depth, &cwds))
+            })
     }
 
     /// Unwraps one simple command to the program it runs, then applies the rules.
-    fn command(
-        &self,
-        mut words: &[String],
-        stdin: Option<&str>,
-        depth: usize,
-        cwds: &[PathBuf],
-    ) -> Option<String> {
+    fn command(&self, mut words: &[String], depth: usize, cwds: &[PathBuf]) -> Option<String> {
         if let Err(e) = crate::shell::within(depth) {
             return Some(cannot_parse(&e));
         }
         let (name, args) = loop {
-            while let [first, rest @ ..] = words {
-                words = match first.as_str() {
-                    "function" => rest.get(1..).unwrap_or_default(),
-                    w if is_assignment(w) || one_of(KEYWORDS, w) => rest,
-                    _ => break,
-                };
-            }
-            let [first, args @ ..] = words else {
+            let [first, args @ ..] = skip_prefix(words) else {
                 return None;
             };
-            let name = first.rsplit('/').next().unwrap_or(first);
+            let name = basename(first);
             words = match name {
                 "sudo" | "doas" | "env" | "command" | "exec" | "nohup" | "nice" | "time"
                 | "timeout" | "setsid" | "stdbuf" => match unwrap(name, args) {
-                    (rest, Some(split)) => {
-                        let line = format!("{split} {}", quote(rest.iter().map(String::as_str)));
-                        return self.script(&line, depth + 1, cwds);
+                    Err(e) => return Some(cannot_parse(&e)),
+                    Ok((rest, Some(split))) => {
+                        let rest = quote(rest.iter().map(String::as_str));
+                        return self.script(&format!("env {split} {rest}"), depth + 1, cwds);
                     }
-                    (rest, None) => rest,
+                    Ok((rest, None)) => rest,
                 },
                 "meta" => match meta_command(args) {
                     Some(inner) => inner,
                     None => break (name, args),
                 },
-                "sh" | "bash" | "zsh" | "dash" => return self.shell(args, stdin, depth, cwds),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" => return self.shell(args, depth, cwds),
                 "eval" => return self.script(&args.join(" "), depth + 1, cwds),
                 "find" => match self.find_exec(args, depth, cwds) {
                     Some(reason) => return Some(reason),
@@ -534,22 +523,19 @@ impl Judge<'_> {
         rule.map(|r| r.message.clone())
     }
 
-    /// `sh -c STR` judges STR; `sh` reading a heredoc (or `sh -s ARGS`) judges
-    /// the heredoc; a script file can't be seen.
-    fn shell(
-        &self,
-        args: &[String],
-        stdin: Option<&str>,
-        depth: usize,
-        cwds: &[PathBuf],
-    ) -> Option<String> {
+    /// `sh -c STR` judges STR (`-` ends the options); stdin is judged by
+    /// [`Judge::script`]; a script file can't be seen; `+o` and the like deny.
+    fn shell(&self, args: &[String], depth: usize, cwds: &[PathBuf]) -> Option<String> {
         let f = Flags::new(args, "oO", "rcfile init-file", true);
-        let script = match args.get(f.rest) {
-            Some(arg) if f.has(Some('c'), "") => arg.as_str(),
-            Some(_) if !f.has(Some('s'), "") => return None,
-            _ => stdin?,
-        };
-        self.script(script, depth + 1, cwds)
+        let mut rest = args.get(f.rest..).unwrap_or_default();
+        if let [dash, more @ ..] = rest {
+            rest = if dash == "-" { more } else { rest };
+        }
+        match rest.first() {
+            Some(arg) if arg.starts_with('+') => Some(cannot_parse("a shell option with +")),
+            Some(script) if f.has(Some('c'), "") => self.script(script, depth + 1, cwds),
+            _ => None,
+        }
     }
 
     /// Judges each `-exec CMD … ;` of a `find`, with `{}` as `.git` when the
@@ -571,13 +557,83 @@ impl Judge<'_> {
                 .iter()
                 .map(|w| w.replace("{}", if git { ".git" } else { "{}" }))
                 .collect();
-            if let Some(reason) = self.command(&words, None, depth + 1, cwds) {
+            if let Some(reason) = self.command(&words, depth + 1, cwds) {
                 return Some(reason);
             }
             args = cmd.get(end..).unwrap_or_default();
         }
         None
     }
+}
+
+/// `words` from the program on: without assignments, keywords and `function f`.
+fn skip_prefix(mut words: &[String]) -> &[String] {
+    while let [first, rest @ ..] = words {
+        words = match first.as_str() {
+            "function" => rest.get(1..).unwrap_or_default(),
+            w if is_assignment(w) || one_of(KEYWORDS, w) => rest,
+            _ => break,
+        };
+    }
+    words
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether a command names a shell, `eval` or `source` anywhere, or runs `.`.
+fn runs_shell(words: &[String]) -> bool {
+    let words = skip_prefix(words);
+    let dot = match words.first().map(String::as_str) {
+        Some(".") => true,
+        Some(w) => one_of("command builtin time", w) && words.iter().any(|w| w == "."),
+        None => false,
+    };
+    dot || words.iter().any(|w| one_of(SHELLS, basename(w)))
+}
+
+/// The folders a script may run `rm` in: `cwds`, every folder a `cd` or
+/// `pushd` anywhere in it (or in a string or heredoc it passes on) names, from
+/// `cwds` and from each other, and an empty path if one names a folder that
+/// can't be known (`cd "$DIR"`, `cd -`).
+fn folders(cmds: &[crate::shell::Command], cwds: &[PathBuf]) -> Vec<PathBuf> {
+    fn targets(cmds: &[crate::shell::Command], depth: usize, out: &mut Vec<String>) {
+        for c in cmds {
+            for (i, w) in c.words.iter().enumerate() {
+                if w == "cd" || w == "pushd" {
+                    let args = c.words.get(i + 1..).unwrap_or_default();
+                    let dir = args.iter().find(|a| *a == "-" || !a.starts_with('-'));
+                    out.push(dir.map_or("~", String::as_str).into());
+                }
+            }
+            let texts = c.words.iter().filter(|w| w.contains(char::is_whitespace));
+            for text in texts.chain(c.stdin.as_ref()) {
+                if let Ok(inner) = crate::shell::parse(text, depth + 1) {
+                    targets(&inner, depth + 1, out);
+                }
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    targets(cmds, 0, &mut dirs);
+    let dirs: Vec<PathBuf> = dirs.iter().map(|d| expand(d)).collect();
+    let unknown = dirs.iter().any(|d| {
+        let d = d.to_string_lossy();
+        d == "-" || d.starts_with('~') || d.contains(['$', '`', '*', '?', '[', '{'])
+    });
+    let mut all = cwds.to_vec();
+    let mut bases: Vec<PathBuf> = cwds.iter().cloned().chain([PathBuf::new()]).collect();
+    for _ in 0..2 {
+        bases = bases
+            .iter()
+            .flat_map(|base| dirs.iter().map(move |d| base.join(d)))
+            .filter(|d| d.is_absolute())
+            .collect();
+        all.extend(bases.iter().cloned());
+    }
+    all.extend(unknown.then(PathBuf::new));
+    all
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -588,30 +644,56 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// The command a wrapper such as `sudo -u x`, `env -i` or `timeout 5` runs,
-/// and the string `env -S` splits into more words in front of it.
-fn unwrap<'a>(wrapper: &str, args: &'a [String]) -> (&'a [String], Option<&'a str>) {
-    let (shorts, longs) = match wrapper {
+/// and the words `env -S` puts in front of it; an error for an option it does
+/// not know, or an `env -S` string it would have to unquote.
+fn unwrap<'a>(
+    wrapper: &str,
+    args: &'a [String],
+) -> Result<(&'a [String], Option<&'a str>), String> {
+    // The options that take a value, then the other options.
+    let (shorts, longs, flags, long_flags) = match wrapper {
         "sudo" | "doas" => (
-            "ugCDhprtTU",
-            "user group close-from chdir host prompt role type",
+            "ugCDhprtTUR",
+            "user group host prompt close-from chdir chroot command-timeout other-user role type",
+            "AbBEeHiKklNnPSsVv",
+            "askpass background bell edit list login non-interactive preserve-env preserve-groups remove-timestamp reset-timestamp set-home shell stdin validate",
         ),
-        "env" => ("uCS", "unset chdir split-string"),
-        "nice" => ("n", "adjustment"),
-        "timeout" => ("sk", "signal kill-after"),
-        "stdbuf" => ("ioe", "input output error"),
-        "exec" => ("a", ""),
-        "time" => ("fo", "format output"),
-        _ => ("", ""),
+        "env" => ("uCS", "unset chdir split-string", "i0v", "ignore-environment null debug"),
+        "nice" => ("n", "adjustment", "0123456789", ""),
+        "timeout" => ("sk", "signal kill-after", "v", "foreground preserve-status verbose"),
+        "stdbuf" => ("ioe", "input output error", "", ""),
+        "exec" => ("a", "", "cl", ""),
+        "time" => ("fo", "format output", "apqv", "append portability quiet verbose"),
+        "command" => ("", "", "pvV", ""),
+        "setsid" => ("", "", "cfw", "ctty fork wait"),
+        _ => ("", "", "", ""),
     };
     let f = Flags::new(args, shorts, longs, true);
-    let split = f.opts.iter().find_map(|(opt, value)| match opt {
-        Opt::Short('S') => *value,
-        Opt::Long(l) if "split-string".starts_with(l) => *value,
-        _ => None,
+    let known = format!("{longs} {long_flags} help version");
+    let unknown = f.opts.iter().find(|(opt, ..)| match *opt {
+        Opt::Short(c) => !shorts.contains(c) && !flags.contains(c),
+        Opt::Long(l) => l.is_empty() || !known.split(' ').any(|k| k.starts_with(l)),
     });
-    let split = split.filter(|_| wrapper == "env");
+    if unknown.is_some() || args.get(f.rest).is_some_and(|a| a == "-") {
+        return Err(format!("an option of {wrapper} it does not know"));
+    }
+    let splits: Vec<_> = (f.opts.iter())
+        .filter(|(opt, ..)| match *opt {
+            Opt::Short(c) => c == 'S',
+            Opt::Long(l) => "split-string".starts_with(l),
+        })
+        .filter(|_| wrapper == "env")
+        .collect();
     let skip = usize::from(wrapper == "timeout");
-    (args.get(f.rest + skip..).unwrap_or_default(), split)
+    match splits.as_slice() {
+        [] => Ok((args.get(f.rest + skip..).unwrap_or_default(), None)),
+        [(_, Some(split), end)]
+            if !split.starts_with('-') && !split.contains(['\\', '\'', '"']) =>
+        {
+            Ok((args.get(*end..).unwrap_or_default(), Some(split)))
+        }
+        _ => Err("env -S with an option, quote, backslash or second -S".into()),
+    }
 }
 
 /// What `meta [opts] exec [--] CMD` or `meta [opts] git …` runs in each repo.
@@ -663,9 +745,10 @@ enum Opt<'a> {
 /// clusters split (`-Df`) and end at a letter that takes a value (`-ekeep`,
 /// `-e keep`); `--x=v`, and `--x v` for a long option that takes a value, are
 /// one option; everything after `--` is an operand. With `posix`, so is
-/// everything from the first operand on (`rest` is where that starts).
+/// everything from the first operand on (`rest` is where that starts). Each
+/// option has its value and the index of the argument after them.
 struct Flags<'a> {
-    opts: Vec<(Opt<'a>, Option<&'a str>)>,
+    opts: Vec<(Opt<'a>, Option<&'a str>, usize)>,
     operands: Vec<&'a str>,
     rest: usize,
 }
@@ -692,17 +775,17 @@ impl<'a> Flags<'a> {
                     .split_once('=')
                     .map_or((long, None), |(n, v)| (n, Some(v)));
                 let takes = value.is_none() && longs.split(' ').any(|l| l.starts_with(name));
-                f.opts
-                    .push((Opt::Long(name), if takes { next(&mut i) } else { value }));
+                let value = if takes { next(&mut i) } else { value };
+                f.opts.push((Opt::Long(name), value, i));
             } else if let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
                 for (at, c) in cluster.char_indices() {
                     if !shorts.contains(c) {
-                        f.opts.push((Opt::Short(c), None));
+                        f.opts.push((Opt::Short(c), None, i));
                         continue;
                     }
                     let attached = cluster.get(at + c.len_utf8()..).filter(|v| !v.is_empty());
-                    f.opts
-                        .push((Opt::Short(c), attached.or_else(|| next(&mut i))));
+                    let value = attached.or_else(|| next(&mut i));
+                    f.opts.push((Opt::Short(c), value, i));
                     break;
                 }
             } else if posix {
@@ -720,7 +803,7 @@ impl<'a> Flags<'a> {
     /// Whether `-short` or `--long` is given; any prefix of `long` counts, as
     /// git and getopt accept a unique one and refuse an ambiguous one.
     fn has(&self, short: Option<char>, long: &str) -> bool {
-        self.opts.iter().any(|(opt, _)| match *opt {
+        self.opts.iter().any(|(opt, ..)| match *opt {
             Opt::Short(c) => short == Some(c),
             Opt::Long(l) => !l.is_empty() && long.starts_with(l),
         })
@@ -729,7 +812,7 @@ impl<'a> Flags<'a> {
     /// Whether an option that makes a command safe is in force: only its
     /// exact letter or full name counts, and a later `--no-…` cancels it.
     fn exempt(&self, short: char, long: &str) -> bool {
-        self.opts.iter().fold(false, |on, (opt, _)| match *opt {
+        self.opts.iter().fold(false, |on, (opt, ..)| match *opt {
             Opt::Short(c) if c == short => true,
             Opt::Long(l) if l == long => true,
             Opt::Long(l) => {
@@ -795,7 +878,8 @@ fn git_rule(sub: &str, args: &[String]) -> Option<&'static str> {
 }
 
 /// `rm -r` of `.git` (or a glob matching it), of a folder holding one (looked
-/// up from each of `cwds`), of `.meta`, or of the workspace, home or root.
+/// up from each of `cwds`), of `.meta`, or of the workspace, home or root; any
+/// `rm -r` when one of `cwds` is unknown (empty).
 fn rm_rule(args: &[String], cwds: &[PathBuf]) -> bool {
     let f = Flags::new(args, "", "", false);
     let dangerous = |p: &str| {
@@ -811,15 +895,15 @@ fn rm_rule(args: &[String], cwds: &[PathBuf]) -> bool {
         (p.is_absolute() && p.join(".git").exists())
             || cwds.iter().any(|cwd| cwd.join(&p).join(".git").exists())
     };
+    let unknown = cwds.iter().any(|cwd| cwd.as_os_str().is_empty());
     (f.has(Some('r'), "recursive") || f.has(Some('R'), ""))
-        && f.operands.iter().any(|p| dangerous(p) || holds_git(p))
+        && (unknown || f.operands.iter().any(|p| dangerous(p) || holds_git(p)))
 }
 
-/// Whether a `find` selects `.git` folders by name or path (`-name`, `-path`…).
+/// Whether a `find` may reach `.git`: any of its arguments (a start path or
+/// the value of `-name`, `-ipath`…) has a `.git` part, in any case.
 fn finds_git(args: &[String]) -> bool {
-    let test = |t: &str| t.starts_with('-') && (t.ends_with("name") || t.ends_with("path"));
-    args.windows(2)
-        .any(|w| matches!(w, [t, p] if test(t) && holds_git_name(p)))
+    args.iter().any(|a| holds_git_name(&a.to_ascii_lowercase()))
 }
 
 /// Whether a part of `path` is `.git`, or a dot-glob (`.*`, `.g*`) that may
@@ -903,7 +987,7 @@ mod tests {
             "env --chdir d git reset --hard",
             "env -S 'git reset --hard'",
             "env --split-string='git reset --hard'",
-            "env -iS'git reset' -- --hard",
+            "env -iS'git reset' --hard",
             "timeout --signal TERM 5 git reset --hard",
             "timeout --kill-after 5 10 rm -rf .",
             "nice --adjustment 5 git reset --hard",
@@ -1018,6 +1102,46 @@ mod tests {
             "echo $(git status",
             "echo $(echo $(echo $(echo $(echo $(git status)))))",
             "eval eval eval eval eval git status",
+            "((1 \")\" <<EOF))\ngit reset --hard\nEOF",
+            "((x = ')' <<EOF))\ngit reset --hard\nEOF",
+            "echo $(( \")\" <<EOF ))\ngit reset --hard\nEOF",
+            "(( \"))'\" )) 2>/dev/null; git reset --hard #'",
+            "(( '))\"' )) 2>/dev/null; git reset --hard #\"",
+            "(( $'))\\'' )) 2>/dev/null; git reset --hard #'",
+            "if ((1<<EOF)); then true; fi\ngit reset --hard\nEOF",
+            "while ((1<<EOF)); do break; done\ngit reset --hard\nEOF",
+            "! ((1<<EOF))\ngit reset --hard\nEOF",
+            "echo $((1<<2))",
+            "((x = 1 << 2))",
+            "if ((1<<2)); then echo ok; fi",
+            "echo \"$(case x in a|esac) ;; x) git reset --hard;; esac)\"",
+            "echo \"$(case x in (esac) ;; x) git reset --hard;; esac)\"",
+            "echo \"$(case a in foo | esac) ;; a) git reset --hard ;; esac)\"",
+            "echo \"$(ca\\\nse a in a) git reset --hard ;; esac)\"",
+            "echo \"$(case x in a) echo hi ;; esac)\"",
+            "case x in (a) git reset --hard ;; esac",
+            "cat <<'EOF' | (true; sh)\ngit reset --hard\nEOF",
+            "cat <<'EOF' | { true; sh; }\ngit reset --hard\nEOF",
+            "cat <<'EOF' | bash -\ngit reset --hard\nEOF",
+            "cat <<'EOF' | sh -\ngit reset --hard\nEOF",
+            "cat <<'EOF' | bash +x\ngit reset --hard\nEOF",
+            "bash - <<'EOF'\ngit reset --hard\nEOF",
+            "bash +o posix -c 'git reset --hard'",
+            "bash -c - 'git reset --hard'",
+            "env -S 'git\\_reset\\_--hard'",
+            "env -S '-i git reset --hard'",
+            "env -S '-u HOME git reset --hard'",
+            "env -S '-i' -S 'git reset --hard'",
+            "env -S 'git push origin' -u +main",
+            "env - git reset --hard",
+            "env -P /bin git reset --hard",
+            "sudo -R / git reset --hard",
+            "sudo --chroot / git reset --hard",
+            "sudo --command-timeout 5 git reset --hard",
+            "find . -iname .GIT -exec rm -r {} +",
+            "find .git -delete",
+            "find .git -exec rm -rf {} +",
+            "find api/.git -delete",
         ];
         let allowed: Vec<_> = deny.iter().filter(|c| builtin(c).is_none()).collect();
         assert!(allowed.is_empty(), "allowed: {allowed:#?}");
@@ -1084,10 +1208,16 @@ mod tests {
             "echo ${x:-'\"'}",
             "echo ${x:-\\\"}",
             "echo \"${x:-'a}b'}\"",
-            "echo $((1<<2))",
-            "((x = 1 << 2))",
-            "echo \"$(case x in a) echo hi ;; esac)\"",
             "f() { echo hi; }",
+            "echo $((1 + 2)); ((x = y * 2)); for ((i = 0; i < 3; i++)); do echo $i; done",
+            "case $x in a) echo a ;; (b) echo b ;; esac",
+            "echo `case x in a) echo hi ;; esac`",
+            "cat <<'EOF' > notes.md\nIt's fine to mention git reset --hard here.\nEOF",
+            "sudo -u root ls",
+            "nice -10 git status",
+            "env -S 'git status'",
+            "bash -x script.sh",
+            "find src -exec rm -rf {} +",
             "timeout --foreground 5 git status",
             "sudo --list",
             "rm -rf build/*",
@@ -1155,6 +1285,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("api/.git")).unwrap();
         std::fs::create_dir_all(dir.path().join("plain")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub/repo/.git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
         let cwd = dir.path().display().to_string();
         let bash = |cwd: &str, command: String| {
             serde_json::json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}})
@@ -1174,6 +1306,12 @@ mod tests {
             (rm("api"), true),
             (rm("plain"), false),
             (bash(&cwd, "cd \"$X\" && rm -rf api".into()), true),
+            (bash(&cwd, "cd missing; cd sub && rm -r repo".into()), true),
+            (bash(&cwd, "cd missing 2>/dev/null; cd sub && rm -rf repo".into()), true),
+            (bash(&cwd, "(cd other && true) && cd sub && rm -rf repo".into()), true),
+            (bash(&cwd, "(cd other && true) && cd sub && rm -rf target".into()), false),
+            (bash(&cwd, "cd - && rm -r plain".into()), true),
+            (bash(&cwd, "cd $(pwd)/plain && rm -r x".into()), true),
         ];
         // A Unix path can be written unquoted into a command and reached from ~.
         #[cfg(not(windows))]
@@ -1184,6 +1322,10 @@ mod tests {
             (bash("/", format!("cd -- {cwd}; rm -rf plain api")), true),
             (bash("/", format!("pushd {cwd} && rm -rf plain")), false),
             (bash("/", format!("(cd /) ; cd {cwd}/plain && rm -rf ../api")), true),
+            (bash("/", format!("if cd {cwd}; then rm -rf api; fi")), true),
+            (bash("/", format!("{{ cd {cwd}; }} && rm -rf api")), true),
+            (bash("/", format!("eval cd {cwd}; rm -rf api")), true),
+            (bash("/", format!("{{ cd {cwd}/sub && rm -rf repo; }}")), true),
             (bash("/", format!("rm -rf ~/{ups}{cwd}/api")), true),
             (bash("/", format!("rm -rf $HOME/{ups}{cwd}/api")), true),
             (bash("/", format!("rm -rf ${{HOME}}/{ups}{cwd}/api")), true),

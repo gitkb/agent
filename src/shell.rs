@@ -4,19 +4,20 @@
 //! It removes quotes, decodes `$'…'`, joins `\`-newline, skips comments,
 //! splits on `; & && || | |& ( ) newline`, drops redirections, keeps heredoc
 //! bodies as the command's stdin, and lexes `$(…)`, backticks and `<(…)` as
-//! commands of their own. A quote, substitution or heredoc it cannot close, or
-//! nesting deeper than [`MAX_DEPTH`], is an error, so the guard can deny it.
+//! commands of their own. What it does not model exactly is an error, so the
+//! guard can deny it: a quote, substitution or heredoc it cannot close, nesting
+//! deeper than [`MAX_DEPTH`], `case` inside `$(…)`, and a quote, backslash,
+//! backtick, `$(`, `<<` or newline inside `((…))`.
 
 /// How deep substitutions and `sh -c` strings may nest.
 pub const MAX_DEPTH: usize = 4;
 
-/// One simple command: its words without quotes, and the text a heredoc or
-/// here-string feeds it (its own, or the one piped in from the command before).
+/// One simple command: its words without quotes, and the text its heredoc or
+/// here-string feeds it.
 #[derive(Debug, Default)]
 pub struct Command {
     pub words: Vec<String>,
     pub stdin: Option<String>,
-    pipe_from: Option<usize>,
 }
 
 /// The simple commands in `src`, nested `depth` levels deep.
@@ -25,13 +26,6 @@ pub fn parse(src: &str, depth: usize) -> Result<Vec<Command>, String> {
     let mut lexer = Lexer::new(src, depth, Vec::new());
     lexer.script(None)?;
     let mut cmds = lexer.cmds;
-    for i in 0..cmds.len() {
-        let piped = cmds.get(i).and_then(|c| c.pipe_from);
-        let piped = piped.and_then(|j| cmds.get(j)?.stdin.clone());
-        if let Some(c) = cmds.get_mut(i).filter(|c| c.stdin.is_none()) {
-            c.stdin = piped;
-        }
-    }
     cmds.retain(|c| !c.words.is_empty());
     Ok(cmds)
 }
@@ -75,20 +69,15 @@ impl Lexer {
         c
     }
 
-    fn start(&mut self, pipe_from: Option<usize>) -> usize {
-        self.cmds.push(Command {
-            pipe_from,
-            ..Command::default()
-        });
+    fn start(&mut self) -> usize {
+        self.cmds.push(Command::default());
         self.cmds.len() - 1
     }
 
-    /// Commands up to the end, or up to `close` (the `)` of `$(`). A
-    /// separator after an empty command (`|&`, `| (sh)`, `|` newline) keeps
-    /// it, and with it the pipe into it.
+    /// Commands up to the end, or up to `close` (the `)` of `$(`).
     fn script(&mut self, close: Option<char>) -> Result<(), String> {
-        let mut cur = self.start(None);
-        let (mut parens, mut cases) = (0usize, 0usize);
+        let mut cur = self.start();
+        let mut parens = 0usize;
         loop {
             let Some(c) = self.at(0) else {
                 return match (close, self.heredocs.first()) {
@@ -99,7 +88,7 @@ impl Lexer {
             };
             let empty = self.cmds.get(cur).is_none_or(|c| c.words.is_empty());
             match c {
-                ')' if parens == 0 && cases == 0 && close == Some(')') => {
+                ')' if parens == 0 && close == Some(')') => {
                     self.i += 1;
                     return Ok(());
                 }
@@ -110,12 +99,7 @@ impl Lexer {
                         self.i += 1;
                     }
                 }
-                '|' => {
-                    self.i += 1;
-                    let from = (self.at(0) != Some('|')).then_some(cur);
-                    cur = self.start(from);
-                }
-                '(' if empty && self.at(1) == Some('(') => {
+                '(' if self.at(1) == Some('(') => {
                     let start = self.i;
                     self.i += 2;
                     if !self.arith()? {
@@ -125,7 +109,7 @@ impl Lexer {
                 }
                 '&' if self.at(1) == Some('>') => self.redirect(cur)?,
                 '<' | '>' if self.at(1) != Some('(') => self.redirect(cur)?,
-                ';' | '&' | '(' | ')' | '\n' => {
+                ';' | '&' | '|' | '(' | ')' | '\n' => {
                     match c {
                         '(' => parens += 1,
                         ')' => parens = parens.saturating_sub(1),
@@ -136,18 +120,14 @@ impl Lexer {
                         self.bodies()?;
                     }
                     if !empty {
-                        cur = self.start(None);
+                        cur = self.start();
                     }
                 }
                 _ => {
-                    // In `case … in a) …;; esac` the `)` does not close `$(`:
-                    // any unquoted `case` opens one, `esac` as a command closes it.
-                    let start = self.i;
                     if let Some(w) = self.word()? {
-                        match self.s.get(start..self.i).unwrap_or_default() {
-                            ['c', 'a', 's', 'e'] => cases += 1,
-                            ['e', 's', 'a', 'c'] if empty => cases = cases.saturating_sub(1),
-                            _ => {}
+                        // A `case` pattern's `)` would end `$(` early.
+                        if close.is_some() && (w == "case" || w == "esac") {
+                            return Err("case inside $(…)".into());
                         }
                         if let Some(cmd) = self.cmds.get_mut(cur) {
                             cmd.words.push(w);
@@ -414,27 +394,22 @@ impl Lexer {
         char::from_u32(acc).unwrap_or('\u{fffd}')
     }
 
-    /// The inside of `((…))` after its opening: no redirections or heredocs,
-    /// but its expansions run. `false` at a lone `)`: it was `( (…) …)`.
+    /// The inside of `((…))` after its opening, which is opaque: `false` at a
+    /// lone `)`, as it was `( (…) …)`. Bash and this lexer may end it at
+    /// different places, so what could hide that is an error.
     fn arith(&mut self) -> Result<bool, String> {
-        self.deeper(|l| {
-            let mut open = 0usize;
-            loop {
-                match l.at(0).ok_or("unterminated ((")? {
-                    '$' => l.dollar(&mut String::new(), true)?,
-                    '`' => l.backtick(&mut String::new(), false)?,
-                    ')' if open == 0 => return Ok(l.bump().is_some() && l.bump() == Some(')')),
-                    c => {
-                        l.i += if c == '\\' { 2 } else { 1 };
-                        match c {
-                            '(' => open += 1,
-                            ')' => open -= 1,
-                            _ => {}
-                        }
-                    }
-                }
+        let mut open = 0usize;
+        loop {
+            match self.bump().ok_or("unterminated ((")? {
+                c @ ('\'' | '"' | '`' | '\\' | '\n') => return Err(format!("{c:?} inside ((…))")),
+                '$' if self.at(0) == Some('(') => return Err("$( inside ((…))".into()),
+                '<' if self.at(0) == Some('<') => return Err("<< inside ((…))".into()),
+                '(' => open += 1,
+                ')' if open == 0 => return Ok(self.bump() == Some(')')),
+                ')' => open -= 1,
+                _ => {}
             }
-        })
+        }
     }
 
     /// `` `…` ``: its commands are lexed one level deeper. Inside `"…"`, `\"` is `"`.
