@@ -1161,9 +1161,7 @@ mod tests {
                 .to_string()
         };
         let rm = |target: &str| bash(&cwd, format!("rm -r {target}"));
-        let home = dirs::home_dir().unwrap();
-        let ups = "../".repeat(home.components().count());
-        let cases = [
+        let mut cases = vec![
             (r#"{"tool_name":"Bash","tool_input":{"command":"git push --force"}"#.to_string(), true),
             (r#"{"tool_name":"Bash","tool_input":{"command":"git push --force","file_path":5}}"#.into(), true),
             (r#"{"tool_name":"bash","tool_input":{"command":["bash","-lc","git push --force"]}}"#.into(), true),
@@ -1175,16 +1173,22 @@ mod tests {
             (r#"{"tool_name":"Grep","tool_input":{"pattern":"git push --force"}}"#.into(), false),
             (rm("api"), true),
             (rm("plain"), false),
+            (bash(&cwd, "cd \"$X\" && rm -rf api".into()), true),
+        ];
+        // A Unix path can be written unquoted into a command and reached from ~.
+        #[cfg(not(windows))]
+        let ups = "../".repeat(dirs::home_dir().unwrap().components().count());
+        #[cfg(not(windows))]
+        cases.extend([
             (bash("/", format!("cd {cwd} && rm -rf api")), true),
             (bash("/", format!("cd -- {cwd}; rm -rf plain api")), true),
             (bash("/", format!("pushd {cwd} && rm -rf plain")), false),
             (bash("/", format!("(cd /) ; cd {cwd}/plain && rm -rf ../api")), true),
-            (bash(&cwd, "cd \"$X\" && rm -rf api".into()), true),
             (bash("/", format!("rm -rf ~/{ups}{cwd}/api")), true),
             (bash("/", format!("rm -rf $HOME/{ups}{cwd}/api")), true),
             (bash("/", format!("rm -rf ${{HOME}}/{ups}{cwd}/api")), true),
             (serde_json::json!({"tool_name": "Bash", "tool_input": {"command": format!("rm -r {cwd}/api")}}).to_string(), true),
-        ];
+        ]);
         let wrong: Vec<_> = cases
             .iter()
             .filter(|(input, denied)| judge_hook(input).is_some() != *denied)
